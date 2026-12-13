@@ -1,7 +1,7 @@
 // VERSION is stamped automatically on every deploy by stamp.js (see firebase.json "predeploy")
-const VERSION = 'ba82249c';
+const VERSION = 'e72fc917';
 const CACHE = 'fleet-shell-' + VERSION;
-const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/favicon.png'];
+const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon.png'];
 
 self.addEventListener('install', e => {
   // tolerant: one missing file must not break the whole install

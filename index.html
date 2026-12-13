@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f8a72">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icons/favicon.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -223,7 +223,7 @@ function showInstallHelp(){
     out.push((isHttps?'✅':'❌')+' الرابط https');
     try{ const r = await fetch('manifest.webmanifest',{cache:'no-store'}); out.push((r.ok?'✅':'❌')+' ملف manifest ('+r.status+')'); }catch(_){ out.push('❌ ملف manifest مش بيتحمّل'); }
     try{ const reg = await navigator.serviceWorker.getRegistration(); out.push((reg?'✅':'❌')+' الـ service worker '+(reg?'مسجّل':'مش مسجّل')); }catch(_){ out.push('❌ الـ service worker غير مدعوم'); }
-    try{ const r = await fetch('icons/icon-512.png',{cache:'no-store'}); out.push((r.ok?'✅':'❌')+' الأيقونة ('+r.status+')'); }catch(_){ out.push('❌ الأيقونة مش بتتحمّل'); }
+    try{ const r = await fetch('icon-512.png',{cache:'no-store'}); out.push((r.ok?'✅':'❌')+' الأيقونة ('+r.status+')'); }catch(_){ out.push('❌ الأيقونة مش بتتحمّل'); }
     out.push((deferredInstall?'✅':'⚠️')+' المتصفح '+(deferredInstall?'جاهز للتثبيت':'لسه ما أرسلش إشارة التثبيت'));
     box.innerHTML = out.join('<br>');
   })();

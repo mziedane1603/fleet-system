@@ -1,0 +1,110 @@
+// TRANSITION rules — they EXPIRE BY THEMSELVES.
+// While  open()  is true the data is open (exactly as exposed as the previous version) so the old users can be moved
+// to Firebase Authentication. The moment the date below passes, every "|| open()" turns false and these rules behave
+// exactly like firestore.rules (strict) — with no further deploy.
+// Do not edit the date by hand: run  node deploy-transition.js  (it stamps now + 48h and deploys).
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function open() { return request.time < timestamp.date(2026, 12, 11); } // TRANSITION_UNTIL
+
+    function myDoc() { return get(/databases/$(database)/documents/fleet_users/$(request.auth.uid)); }
+    function isMember() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/fleet_users/$(request.auth.uid))
+        && myDoc().data.active == true;
+    }
+    function isAdmin() { return isMember() && myDoc().data.isAdmin == true; }
+    function can(page) { return isAdmin() || (isMember() && page in myDoc().data.permissions); }
+    function setupWindow() {
+      return request.auth != null
+        && !exists(/databases/$(database)/documents/fleet_meta/init)
+        && existsAfter(/databases/$(database)/documents/fleet_meta/init);
+    }
+    function wellFormed(id) { return request.resource.data.id == id && request.resource.data.keys().size() <= 40; }
+
+    match /fleet_users/{uid} {
+      allow get: if isAdmin() || (request.auth != null && request.auth.uid == uid) || open();
+      allow list: if isAdmin() || open();
+      allow create: if request.resource.data.id == uid
+                    && (isAdmin()
+                        || (setupWindow() && request.auth.uid == uid && request.resource.data.isAdmin == true)
+                        || open());
+      allow update: if isAdmin()
+                    || (request.auth != null && request.auth.uid == uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChange']))
+                    || open();
+      allow delete: if isAdmin() || open();
+    }
+
+    // username -> hidden e-mail. Nobody can re-point someone else's name, even during the window.
+    match /fleet_usernames/{h} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAdmin() || setupWindow()
+                    || (open() && request.auth != null && request.resource.data.uid == request.auth.uid);
+      allow update: if isAdmin()
+                    || (open() && request.auth != null && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid);
+      allow delete: if isAdmin()
+                    || (open() && request.auth != null && resource.data.uid == request.auth.uid);
+    }
+
+    match /fleet_meta/init {
+      allow get: if true;
+      allow create: if request.auth != null;
+      allow update, delete: if false;
+    }
+    match /fleet_meta/settings {
+      allow read: if isMember() || open();
+      allow write: if can('alerts') || open();
+    }
+    match /fleet_meta/migration { allow read, write: if isAdmin() || open(); }
+    match /fleetSystem/{doc} {
+      allow read: if isAdmin() || open();
+      allow write: if false;
+    }
+
+    match /fleet_audit/{id} {
+      allow read: if isAdmin() || open();
+      allow create: if (isMember()
+                        && request.resource.data.id == id
+                        && request.resource.data.uid == request.auth.uid
+                        && request.resource.data.by == myDoc().data.username
+                        && request.resource.data.serverAt == request.time)
+                    || (open() && request.resource.data.id == id && request.resource.data.keys().hasAll(['at', 'by', 'action']));
+      allow update, delete: if false;
+    }
+
+    match /fleet_vehicles/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('vehicles') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('vehicles') || open();
+    }
+    match /fleet_drivers/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('drivers-lines') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('drivers-lines') || open();
+    }
+    match /fleet_lines/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('drivers-lines') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('drivers-lines') || open();
+    }
+    match /fleet_expenseTypes/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('expense-types') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('expense-types') || open();
+    }
+    match /fleet_dailyLogs/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('daily-log') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('daily-log') || open();
+    }
+    match /fleet_expenses/{id} {
+      allow read: if isMember() || open();
+      allow create, update: if (can('expenses') && wellFormed(id)) || (open() && wellFormed(id));
+      allow delete: if can('expenses') || open();
+    }
+  }
+}

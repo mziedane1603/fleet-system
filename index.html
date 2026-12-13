@@ -142,6 +142,11 @@ tbody tr:last-child td{border-bottom:none;}
 .loading{padding:60px;text-align:center;color:var(--muted);}
 hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0;}
 .chk{display:flex;align-items:center;gap:6px;}
+
+.sync-banner{position:fixed;top:0;left:0;right:0;z-index:300;display:none;align-items:center;justify-content:center;gap:10px;padding:9px 14px;font-size:12.5px;font-weight:700;}
+.sync-banner.warn{background:#fdf3dc;color:#8a6208;border-bottom:1px solid #f0dca0;}
+.sync-banner.err{background:#fdeceb;color:#b3322f;border-bottom:1px solid #f4c9c7;}
+.sync-banner button{border:1px solid currentColor;background:transparent;color:inherit;border-radius:6px;padding:2px 10px;cursor:pointer;font-family:inherit;}
 </style>
 </head>
 <body>
@@ -152,9 +157,9 @@ hr.sep{border:none;border-top:1px solid var(--border);margin:16px 0;}
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-auth.js";
+import { terminate, clearIndexedDbPersistence, waitForPendingWrites, getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, getDoc, getDocs, getDocFromServer, setDoc, deleteDoc, serverTimestamp, runTransaction, collection, onSnapshot, writeBatch, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
 
-/* ---------------- Firebase ---------------- */
 const firebaseConfig = {
   apiKey: "AIzaSyAlgja4VrazMhzarfXZ2-XipPK6k5vXc0I",
   authDomain: "fleetsystem-415e0.firebaseapp.com",
@@ -165,16 +170,10 @@ const firebaseConfig = {
   measurementId: "G-FZX5EMYZQD"
 };
 const fbApp = initializeApp(firebaseConfig);
-const db = getFirestore(fbApp);
-const FS_COLLECTION = 'fleetSystem';
-
-/* ---------------- State ---------------- */
-let DEFS = { vehicles: [], drivers: [], lines: [], expenseTypes: [], users: [] };
-let MOV = { dailyLogs: [], expenses: [] };
-let SETTINGS = { oilChangeThreshold: 5000, licenseAlertDays: 30 };
-let currentView = 'dashboard';
-let currentUser = null;
-let storageReady = true;
+let db;
+try { db = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+catch (e) { console.warn('Persistent cache unavailable — using memory cache', e); db = getFirestore(fbApp); }
+const auth = getAuth(fbApp);
 
 const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
 <defs>
@@ -200,28 +199,7 @@ const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" 
   </g>
 </g>
 </svg>`;
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
-const todayStr = () => new Date().toISOString().slice(0,10);
-const fmtNum = n => Number(n||0).toLocaleString('en-US');
-const fmtMoney = n => Number(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
-const esc = s => (s==null?'':String(s)).replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 
-async function hashPassword(pw){
-  const enc = new TextEncoder().encode(pw);
-  const buf = await crypto.subtle.digest('SHA-256', enc);
-  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
-}
-
-function toast(msg){
-  const wrap = document.getElementById('toastWrap');
-  const el = document.createElement('div');
-  el.className = 'toast';
-  el.textContent = msg;
-  wrap.appendChild(el);
-  setTimeout(()=>el.remove(), 2600);
-}
-
-/* ---------------- Storage (Firebase Firestore) ---------------- */
 function showInstallHelp(){
   const ua = navigator.userAgent;
   const isIOS = /iPhone|iPad|iPod/i.test(ua);
@@ -256,397 +234,456 @@ async function installApp(){
   if(deferredInstall){ deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall=null; return; }
   showInstallHelp();
 }
-const APP_VERSION = 'v4';
+const APP_VERSION = 'v7.2';
 
 window.addEventListener('beforeinstallprompt', e=>{ e.preventDefault(); deferredInstall = e; if(currentUser) renderApp(); });
-if('serviceWorker' in navigator){ window.addEventListener('load', ()=>navigator.serviceWorker.register('sw.js').catch(()=>{})); }
-let dbError = null; // holds last connection/permission error message, if any
-async function loadState(){
-  try{
-    const d = await getDoc(doc(db, FS_COLLECTION, 'definitions'));
-    if(d.exists()) DEFS = { vehicles:[], drivers:[], lines:[], expenseTypes:[], users:[], ...d.data() };
-  }catch(e){ console.error(e); dbError = e.message || String(e); }
-  try{
-    const m = await getDoc(doc(db, FS_COLLECTION, 'movements'));
-    if(m.exists()) MOV = { dailyLogs:[], expenses:[], ...m.data() };
-  }catch(e){ console.error(e); dbError = e.message || String(e); }
-  try{
-    const s = await getDoc(doc(db, FS_COLLECTION, 'settings'));
-    if(s.exists()) SETTINGS = { oilChangeThreshold:5000, licenseAlertDays:30, ...s.data() };
-  }catch(e){ console.error(e); dbError = e.message || String(e); }
+let swWaiting = null;
+function showUpdateBanner(){
+  if(document.getElementById('updateBanner')) return;
+  const b = document.createElement('div'); b.id = 'updateBanner';
+  b.style.cssText = 'position:fixed;bottom:16px;right:16px;left:16px;max-width:420px;margin:auto;z-index:250;background:#0b6e5c;color:#fff;padding:12px 14px;border-radius:12px;display:flex;align-items:center;gap:10px;justify-content:space-between;font-size:13px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.2)';
+  b.innerHTML = '<span>🔄 فيه نسخة جديدة من التطبيق</span><button style="background:#fff;color:#0b6e5c;border:none;border-radius:8px;padding:6px 12px;font-weight:800;cursor:pointer;font-family:inherit">تحديث الآن</button>';
+  b.querySelector('button').onclick = () => { if(swWaiting) swWaiting.postMessage('SKIP_WAITING'); else location.reload(); };
+  document.body.appendChild(b);
 }
-async function saveDefs(){
-  try{ await setDoc(doc(db, FS_COLLECTION, 'definitions'), JSON.parse(JSON.stringify(DEFS))); dbError = null; return true; }
-  catch(e){ console.error(e); storageReady=false; dbError = e.message || String(e); toast('تعذر حفظ البيانات على Firebase — راجع صلاحيات Firestore'); return false; }
-}
-async function saveMov(){
-  try{ await setDoc(doc(db, FS_COLLECTION, 'movements'), JSON.parse(JSON.stringify(MOV))); dbError = null; return true; }
-  catch(e){ console.error(e); storageReady=false; dbError = e.message || String(e); toast('تعذر حفظ البيانات على Firebase — راجع صلاحيات Firestore'); return false; }
-}
-async function saveSettings(){
-  try{ await setDoc(doc(db, FS_COLLECTION, 'settings'), JSON.parse(JSON.stringify(SETTINGS))); dbError = null; return true; }
-  catch(e){ console.error(e); storageReady=false; dbError = e.message || String(e); toast('تعذر حفظ الإعدادات على Firebase'); return false; }
+if('serviceWorker' in navigator){
+  const hadController = !!navigator.serviceWorker.controller;
+  window.addEventListener('load', async ()=>{
+    try{
+      const reg = await navigator.serviceWorker.register('sw.js');
+      const track = w => w.addEventListener('statechange', ()=>{ if(w.state==='installed' && navigator.serviceWorker.controller){ swWaiting = w; showUpdateBanner(); } });
+      if(reg.waiting && navigator.serviceWorker.controller){ swWaiting = reg.waiting; showUpdateBanner(); }
+      reg.addEventListener('updatefound', ()=>{ if(reg.installing) track(reg.installing); });
+      let reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', ()=>{ if(!hadController || reloading) return; reloading = true; location.reload(); });
+    }catch(e){ console.error('Service worker registration failed', e); }
+  });
 }
 
-/* ---------------- Derived helpers ---------------- */
-function vehicleById(id){ return DEFS.vehicles.find(v=>v.id===id); }
-function lineById(id){ return DEFS.lines.find(l=>l.id===id); }
-function driverById(id){ return DEFS.drivers.find(d=>d.id===id); }
-function expTypeById(id){ return DEFS.expenseTypes.find(e=>e.id===id); }
+/* ================= STATE ================= */
+let DEFS = { vehicles: [], drivers: [], lines: [], expenseTypes: [], users: [] };
+let MOV = { dailyLogs: [], expenses: [] };
+let AUDIT = [];
+let SETTINGS = { oilChangeThreshold: 5000, licenseAlertDays: 30, missingReadingDays: 3 };
+let currentView = 'dashboard';
+let currentUser = null;
+let dbError = null;
+let appReady = false;
+let firstRunAllowed = false;
+const loadedOnce = {};
+let repaired = false;
+let formDirty = false;
+const editing = { vehicle: null, log: null, expense: null, user: null };
+const viewFilter = {
+  log: { vehicleId: '', from: '', to: '', limit: 100 },
+  exp: { vehicleId: '', from: '', to: '', limit: 100 }
+};
 
-function vehicleLogsSorted(vehicleId){
-  return MOV.dailyLogs.filter(l=>l.vehicleId===vehicleId).sort((a,b)=>a.date.localeCompare(b.date)||a._seq-b._seq);
+/* ================= HELPERS ================= */
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const pad2 = n => String(n).padStart(2, '0');
+const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); };
+const daysBetween = (a, b) => Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+const fmtNum = n => Number(n || 0).toLocaleString('en-US');
+const fmtMoney = n => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const num = (v, d = 0) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
+const esc = s => (s == null ? '' : String(s)).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+const safePhoto = p => (typeof p === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p)) ? p : '';
+const MIN_PW = 8;
+
+let lastSave = { at: 0, state: true };
+function toast(msg) {
+  if (Date.now() - lastSave.at < 4000 && /^تم/.test(msg)) {
+    if (lastSave.state === 'pending') msg += ' — ⏳ محفوظ على الجهاز ولسه ما اترفعش للسيرفر';
+    else if (lastSave.state === false) msg = '⚠️ لم يتم الحفظ على السيرفر';
+  }
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
 }
-function computeCumulativeKm(vehicleId, uptoEntryId){
-  const logs = vehicleLogsSorted(vehicleId);
+
+function stamp(r, isNew) {
+  const now = new Date().toISOString(), by = currentUser ? currentUser.username : '-';
+  if (isNew) { r.createdAt = now; r.createdBy = by; }
+  r.updatedAt = now; r.updatedBy = by;
+  return r;
+}
+async function logAudit(action, entity, label, snap) {
+  AUDIT.unshift({
+    id: uid(), at: new Date().toISOString(), by: currentUser ? currentUser.username : '-', uid: (auth.currentUser && auth.currentUser.uid) || null,
+    action, entity, label: label || '', snap: snap ? JSON.parse(JSON.stringify(snap)) : null
+  });
+  saveAudit(); // not awaited: the log must never delay (or block) the user's own save
+}
+
+/* ================= PASSWORDS ================= */
+const _enc = new TextEncoder();
+const _hex = b => Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join('');
+const _unhex = h => new Uint8Array(h.match(/.{2}/g).map(x => parseInt(x, 16)));
+async function sha256(pw) { return _hex(await crypto.subtle.digest('SHA-256', _enc.encode(pw))); }
+async function pbkdf2(pw, saltHex) {
+  const k = await crypto.subtle.importKey('raw', _enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return _hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: _unhex(saltHex), iterations: 150000 }, k, 256));
+}
+async function makeCred(pw) {
+  const salt = _hex(crypto.getRandomValues(new Uint8Array(16)));
+  return { salt, passwordHash: await pbkdf2(pw, salt) };
+}
+async function checkPw(u, pw) {
+  return u.salt ? (await pbkdf2(pw, u.salt)) === u.passwordHash : (await sha256(pw)) === u.passwordHash;
+}
+
+/* ================= FIRESTORE: ONE DOCUMENT PER RECORD ================= */
+const COL_PREFIX = 'fleet_';
+const COLS = {
+  vehicles: { get: () => DEFS.vehicles, set: a => { DEFS.vehicles = a; } },
+  drivers: { get: () => DEFS.drivers, set: a => { DEFS.drivers = a; } },
+  lines: { get: () => DEFS.lines, set: a => { DEFS.lines = a; } },
+  expenseTypes: { get: () => DEFS.expenseTypes, set: a => { DEFS.expenseTypes = a; } },
+  users: { get: () => DEFS.users, set: a => { DEFS.users = a; } },
+  dailyLogs: { get: () => MOV.dailyLogs, set: a => { MOV.dailyLogs = a; } },
+  expenses: { get: () => MOV.expenses, set: a => { MOV.expenses = a; } },
+  audit: { get: () => AUDIT, set: a => { AUDIT = a; }, query: true, noDelete: true }
+};
+const SYNCED = {};
+const pendingFlags = {};
+Object.keys(COLS).forEach(k => { SYNCED[k] = new Map(); pendingFlags[k] = false; });
+let pendingCount = 0, pendingSince = 0, saveError = null;
+
+function updateSyncBanner() {
+  let el = document.getElementById('syncBanner');
+  if (!el) { el = document.createElement('div'); el.id = 'syncBanner'; document.body.appendChild(el); }
+  const waiting = pendingCount > 0 || Object.values(pendingFlags).some(Boolean);
+  if (saveError) {
+    el.className = 'sync-banner err';
+    el.innerHTML = '⛔ فشل حفظ بعض التغييرات ورجعت لحالتها السابقة: ' + esc(saveError) + ' <button id="syncDismiss">إخفاء</button>';
+    el.style.display = 'flex';
+    el.querySelector('#syncDismiss').onclick = () => { saveError = null; updateSyncBanner(); };
+  } else if (!navigator.onLine) {
+    el.className = 'sync-banner warn';
+    el.textContent = '📴 مفيش إنترنت — شغلك محفوظ على الجهاز وهيترفع أول ما النت يرجع.';
+    el.style.display = 'flex';
+  } else if (waiting && Date.now() - pendingSince > 2500) {
+    el.className = 'sync-banner warn';
+    el.textContent = '⏳ جارِ مزامنة التغييرات مع السيرفر... متقفلش الصفحة.';
+    el.style.display = 'flex';
+  } else {
+    el.style.display = 'none';
+  }
+}
+window.addEventListener('online', updateSyncBanner);
+window.addEventListener('offline', updateSyncBanner);
+window.addEventListener('beforeunload', e => { if (!window.__wiping && (pendingCount > 0 || saveError)) { e.preventDefault(); e.returnValue = ''; } });
+document.addEventListener('input', () => { formDirty = true; });
+
+async function pushChanges(names) {
+  const ops = [];
+  for (const name of names) {
+    const arr = COLS[name].get(), base = SYNCED[name], seen = new Set();
+    for (const it of arr) {
+      if (!it.id) it.id = uid();
+      seen.add(it.id);
+      const j = JSON.stringify(it);
+      if (name === 'audit' && base.has(it.id)) continue; // audit entries are write-once
+      if (base.get(it.id) !== j) ops.push({ t: 'set', name, id: it.id, j, data: name === 'audit' ? { ...JSON.parse(j), serverAt: serverTimestamp() } : JSON.parse(j) });
+    }
+    if (!COLS[name].noDelete && loadedOnce[name]) for (const id of base.keys()) if (!seen.has(id)) ops.push({ t: 'del', name, id });
+  }
+  if (!ops.length) return true;
+  if (pendingCount === 0) pendingSince = Date.now();
+  pendingCount++;
+  setTimeout(updateSyncBanner, 2600);
+  const commitAll = (async () => {
+    for (let i = 0; i < ops.length; i += 400) {
+      const b = writeBatch(db);
+      ops.slice(i, i + 400).forEach(o => {
+        const r = doc(db, COL_PREFIX + o.name, o.id);
+        if (o.t === 'set') b.set(r, o.data); else b.delete(r);
+      });
+      await b.commit();
+    }
+  })();
+  commitAll.then(() => { saveError = null; ops.forEach(o => { if (o.t === 'set') { if (!SYNCED[o.name].has(o.id)) SYNCED[o.name].set(o.id, o.j); } else SYNCED[o.name].delete(o.id); }); })
+    .catch(e => { console.error(e); saveError = e.message || String(e); toast('⚠️ فشل حفظ التغييرات'); })
+    .finally(() => { pendingCount--; updateSyncBanner(); });
+  const res = await Promise.race([commitAll.then(() => true, () => false), new Promise(r => setTimeout(() => r('pending'), window.__PENDING_MS || 4000))]);
+  const worst = (a, b) => (a === false || b === false) ? false : ((a === 'pending' || b === 'pending') ? 'pending' : true);
+  const now = Date.now();
+  lastSave = { at: now, state: (now - lastSave.at < 4000) ? worst(lastSave.state, res) : res };
+  return res;
+}
+const saveDefs = () => pushChanges(['vehicles', 'drivers', 'lines', 'expenseTypes', 'users']);
+const saveMov = () => pushChanges(['dailyLogs', 'expenses']);
+const saveAudit = () => pushChanges(['audit']);
+async function saveSettings() {
+  try { await setDoc(doc(db, 'fleet_meta', 'settings'), JSON.parse(JSON.stringify(SETTINGS))); return true; }
+  catch (e) { console.error(e); toast('تعذر حفظ الإعدادات'); return false; }
+}
+
+let remoteTimer = null;
+function onRemoteChange() {
+  clearTimeout(remoteTimer);
+  remoteTimer = setTimeout(() => {
+    updateSyncBanner();
+    if (!appReady || !currentUser) return;
+    const stillValid = DEFS.users.find(u => u.id === currentUser.id && u.active !== false);
+    if (!stillValid) { secureSignOut({ interactive: false, note: 'تم إيقاف حسابك أو حذفه' }); return; }
+    currentUser.isAdmin = !!stillValid.isAdmin; currentUser.permissions = stillValid.permissions || [];
+    const ae = document.activeElement;
+    const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
+    if (typing || formDirty) { refreshBadges(); return; }
+    renderApp();
+  }, 200);
+}
+function refreshBadges() {
+  const b = document.querySelector('.nav-badge');
+  const n = allAlerts().length;
+  if (b) b.textContent = n;
+}
+
+let unsubs = [];
+function detachListeners() {
+  unsubs.forEach(f => { try { f(); } catch (_) { } });
+  unsubs = [];
+  Object.keys(COLS).forEach(k => { loadedOnce[k] = false; SYNCED[k] = new Map(); pendingFlags[k] = false; });
+  DEFS = { vehicles: [], drivers: [], lines: [], expenseTypes: [], users: [] };
+  MOV = { dailyLogs: [], expenses: [] };
+  AUDIT = [];
+}
+
+function attachListeners(isAdmin) {
+  const names = Object.keys(COLS).filter(n => n !== 'audit' || isAdmin);
+  const cols = names.map(name => new Promise(resolve => {
+    const c = COLS[name];
+    let first = true;
+    const handle = (arr, meta, changed) => {
+      pendingFlags[name] = meta.hasPendingWrites;
+      if (changed || first) {
+        c.set(arr);
+        SYNCED[name] = new Map(arr.map(x => [x.id, JSON.stringify(x)]));
+      }
+      const authoritative = !meta.fromCache;
+      if (authoritative) { loadedOnce[name] = true; dbError = null; }
+      if (first) { if (authoritative || arr.length > 0) { first = false; resolve(); } }
+      else if (changed) onRemoteChange();
+      else updateSyncBanner();
+    };
+    const onErr = err => { console.error(err); dbError = err.message || String(err); if (first) { first = false; resolve(); } };
+    if (name === 'users' && !isAdmin) {
+      // non-admins may only read their own user document
+      unsubs.push(onSnapshot(doc(db, COL_PREFIX + 'users', currentUser.id), { includeMetadataChanges: true }, s => {
+        const arr = s.exists() ? [s.data()] : [];
+        const changed = arr.length !== SYNCED.users.size || arr.some(x => SYNCED.users.get(x.id) !== JSON.stringify(x));
+        handle(arr, s.metadata, changed);
+      }, onErr));
+    } else {
+      const ref = collection(db, COL_PREFIX + name);
+      const q = c.query ? query(ref, orderBy('at', 'desc'), limit(300)) : ref;
+      unsubs.push(onSnapshot(q, { includeMetadataChanges: true }, snap => handle(snap.docs.map(d => d.data()), snap.metadata, snap.docChanges().length > 0), onErr));
+    }
+  }));
+  const settingsP = new Promise(resolve => {
+    let first = true;
+    unsubs.push(onSnapshot(doc(db, 'fleet_meta', 'settings'), s => {
+      if (s.exists()) SETTINGS = { oilChangeThreshold: 5000, licenseAlertDays: 30, missingReadingDays: 3, ...s.data() };
+      if (first) { first = false; resolve(); } else onRemoteChange();
+    }, err => { console.error(err); dbError = err.message || String(err); if (first) { first = false; resolve(); } }));
+  });
+  return Promise.race([
+    Promise.all([...cols, settingsP]),
+    new Promise(r => setTimeout(r, window.__LOAD_TIMEOUT || 15000))
+  ]);
+}
+
+/* one-time move of the old 3-document layout into per-record documents */
+async function migrateIfNeeded() {
+  try {
+    const mref = doc(db, 'fleet_meta', 'migration');
+    if ((await getDoc(mref)).exists()) return;
+    const old = {};
+    for (const n of ['definitions', 'movements', 'settings']) {
+      const s = await getDoc(doc(db, 'fleetSystem', n));
+      old[n] = s.exists() ? s.data() : null;
+    }
+    const ops = [];
+    const add = (name, arr) => (arr || []).forEach(it => { if (!it) return; if (!it.id) it.id = uid(); ops.push([name, it]); });
+    if (old.definitions) ['vehicles', 'drivers', 'lines', 'expenseTypes', 'users'].forEach(k => add(k, old.definitions[k]));
+    if (old.movements) { add('dailyLogs', old.movements.dailyLogs); add('expenses', old.movements.expenses); }
+    for (let i = 0; i < ops.length; i += 400) {
+      const b = writeBatch(db);
+      ops.slice(i, i + 400).forEach(([name, it]) => b.set(doc(db, COL_PREFIX + name, it.id), JSON.parse(JSON.stringify(it))));
+      await b.commit();
+    }
+    if (old.settings) await setDoc(doc(db, 'fleet_meta', 'settings'), old.settings);
+    await setDoc(mref, { at: new Date().toISOString(), migrated: ops.length });
+  } catch (e) { console.error(e);  }
+}
+
+/* ================= LOOKUPS & DERIVED ================= */
+const vehicleById = id => DEFS.vehicles.find(v => v.id === id);
+const lineById = id => DEFS.lines.find(l => l.id === id);
+const driverById = id => DEFS.drivers.find(d => d.id === id);
+const expTypeById = id => DEFS.expenseTypes.find(e => e.id === id);
+const activeVehicles = () => DEFS.vehicles.filter(v => !v.archived);
+function vName(r) { const v = vehicleById(r.vehicleId); return v ? (v.name || v.plateNumber) : ((r.vehicleName || 'سيارة') + ' (محذوفة)'); }
+function lName(r) { if (r.lineName !== undefined) return r.lineName; const v = vehicleById(r.vehicleId); return (v && lineById(v.lineId) || {}).name || ''; }
+function tName(r) { const t = expTypeById(r.expenseTypeId); return t ? t.name : (r.typeName || '-'); }
+function nextCode(kind) {
+  const nums = (DEFS[kind] || []).map(x => parseInt(x.code, 10)).filter(Number.isFinite);
+  return String((nums.length ? Math.max(...nums) : 0) + 1);
+}
+
+const logCmp = (a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || '') || String(a.id).localeCompare(String(b.id));
+const vehicleLogsSorted = vid => MOV.dailyLogs.filter(l => l.vehicleId === vid).sort(logCmp);
+
+/* distance chain is always derived from the sorted readings — never trusted from storage */
+function recalcLogs(vid) {
+  let prev = null;
+  vehicleLogsSorted(vid).forEach(l => {
+    const today = num(l.odometerToday);
+    if (prev === null) { l.odometerYesterday = today; l.distance = 0; l.baseline = true; }
+    else { l.odometerYesterday = prev; l.distance = Math.max(0, today - prev); l.baseline = false; }
+    prev = today;
+  });
+}
+function prevReading(vid, date, excludeId) {
+  const b = vehicleLogsSorted(vid).filter(l => l.id !== excludeId && l.date < date).pop();
+  return b ? num(b.odometerToday) : null;
+}
+function validateReading(vid, date, reading, excludeId) {
+  const logs = vehicleLogsSorted(vid).filter(l => l.id !== excludeId);
+  if (logs.some(l => l.date === date)) return 'فيه قراءة مسجلة بالفعل لنفس السيارة في نفس اليوم — عدّليها بدل ما تضيفي واحدة جديدة.';
+  const before = logs.filter(l => l.date < date).pop();
+  const after = logs.find(l => l.date > date);
+  if (before && reading < num(before.odometerToday)) return `القراءة أقل من القراءة اللي قبلها (${fmtNum(before.odometerToday)} بتاريخ ${before.date}).`;
+  if (after && reading > num(after.odometerToday)) return `القراءة أكبر من القراءة اللي بعدها (${fmtNum(after.odometerToday)} بتاريخ ${after.date}).`;
+  return null;
+}
+function cumulativeAt(vid, uptoId) {
   let cum = 0;
-  for(const l of logs){
-    cum += Number(l.distance)||0;
-    if(l.id===uptoEntryId) return cum;
-    if(l.oilChanged) cum = 0;
+  for (const l of vehicleLogsSorted(vid)) {
+    if (l.oilChanged) cum = 0; else cum += num(l.distance);
+    if (l.id === uptoId) return cum;
   }
   return cum;
 }
-function lastOdometer(vehicleId, beforeDate){
-  const logs = vehicleLogsSorted(vehicleId).filter(l=> l.date <= beforeDate);
-  if(!logs.length) return 0;
-  return Number(logs[logs.length-1].odometerToday)||0;
-}
 
-function licenseAlerts(){
-  const out = [];
-  const today = new Date();
-  DEFS.vehicles.forEach(v=>{
-    if(!v.licenseDate) return;
-    const d = new Date(v.licenseDate);
-    const diffDays = Math.ceil((d - today)/86400000);
-    if(diffDays < 0){
-      out.push({level:'danger', title:`رخصة السيارة "${v.name||v.plateNumber}" منتهية`, sub:`انتهت في ${v.licenseDate}`});
-    } else if(diffDays <= SETTINGS.licenseAlertDays){
-      out.push({level:'warn', title:`رخصة السيارة "${v.name||v.plateNumber}" قاربت على الانتهاء`, sub:`تنتهي خلال ${diffDays} يوم (${v.licenseDate})`});
-    }
+/* ================= ALERTS ================= */
+function licenseAlerts() {
+  const out = [], t = todayStr();
+  activeVehicles().forEach(v => {
+    if (!v.licenseDate) return;
+    const diff = daysBetween(t, v.licenseDate);
+    const n = v.name || v.plateNumber;
+    if (diff < 0) out.push({ level: 'danger', title: `رخصة السيارة "${n}" منتهية`, sub: `انتهت من ${-diff} يوم (${v.licenseDate})` });
+    else if (diff === 0) out.push({ level: 'danger', title: `رخصة السيارة "${n}" تنتهي اليوم`, sub: v.licenseDate });
+    else if (diff <= num(SETTINGS.licenseAlertDays, 30)) out.push({ level: 'warn', title: `رخصة السيارة "${n}" قاربت على الانتهاء`, sub: `تنتهي خلال ${diff} يوم (${v.licenseDate})` });
   });
   return out;
 }
-function oilAlerts(){
-  const out = [];
-  DEFS.vehicles.forEach(v=>{
+function oilAlerts() {
+  const out = [], th = num(SETTINGS.oilChangeThreshold, 5000);
+  if (th <= 0) return out;
+  activeVehicles().forEach(v => {
     const logs = vehicleLogsSorted(v.id);
-    if(!logs.length) return;
-    const last = logs[logs.length-1];
-    const cum = computeCumulativeKm(v.id, last.id);
-    if(cum >= SETTINGS.oilChangeThreshold){
-      out.push({level:'danger', title:`السيارة "${v.name||v.plateNumber}" تحتاج تغيير زيت`, sub:`قطعت ${fmtNum(cum)} كم منذ آخر تغيير`});
-    } else if(cum >= SETTINGS.oilChangeThreshold*0.8){
-      out.push({level:'warn', title:`السيارة "${v.name||v.plateNumber}" تقترب من موعد تغيير الزيت`, sub:`قطعت ${fmtNum(cum)} كم من ${fmtNum(SETTINGS.oilChangeThreshold)} كم`});
-    }
+    if (!logs.length) return;
+    const cum = cumulativeAt(v.id, logs[logs.length - 1].id);
+    const n = v.name || v.plateNumber;
+    if (cum >= th) out.push({ level: 'danger', title: `السيارة "${n}" تحتاج تغيير زيت`, sub: `قطعت ${fmtNum(cum)} كم منذ آخر تغيير` });
+    else if (cum >= th * 0.8) out.push({ level: 'warn', title: `السيارة "${n}" تقترب من موعد تغيير الزيت`, sub: `قطعت ${fmtNum(cum)} كم من ${fmtNum(th)} كم` });
   });
   return out;
 }
-function allAlerts(){ return [...licenseAlerts(), ...oilAlerts()]; }
-
-/* ---------------- Nav ---------------- */
-const NAV = [
-  {group:'', items:[{id:'dashboard', label:'الرئيسية', icon:'🏠'}]},
-  {group:'التعريفات', items:[
-    {id:'vehicles', label:'السيارات', icon:'🚗'},
-    {id:'drivers-lines', label:'السائقين وخطوط التوزيع', icon:'🧭'},
-    {id:'expense-types', label:'أنواع المصروفات', icon:'🏷️'},
-  ]},
-  {group:'الحركة اليومية', items:[
-    {id:'daily-log', label:'القراءات اليومية', icon:'📋'},
-    {id:'expenses', label:'المصروفات', icon:'💰'},
-  ]},
-  {group:'النظام', items:[
-    {id:'reports', label:'التقارير', icon:'📊'},
-    {id:'alerts', label:'التنبيهات', icon:'🔔', badge:true},
-    {id:'import-export', label:'استيراد وتصدير', icon:'📥'},
-    {id:'backup', label:'النسخ الاحتياطي', icon:'💾'},
-  ]},
-  {group:'الإدارة', items:[
-    {id:'users-manage', label:'المستخدمون والصلاحيات', icon:'👥', adminOnly:true},
-  ]},
-];
-const ALL_VIEW_IDS = NAV.flatMap(g=>g.items).map(it=>it.id);
-
-function canAccess(viewId){
-  if(!currentUser) return false;
-  if(viewId==='dashboard' || viewId==='change-password') return true;
-  if(currentUser.isAdmin) return true;
-  if(viewId==='users-manage') return false;
-  return (currentUser.permissions||[]).includes(viewId);
-}
-
-function renderApp(){
-  const app = document.getElementById('app');
-  if(!currentUser){ renderLogin(app); return; }
-  const alertsCount = allAlerts().length;
-  const currentLabel = NAV.flatMap(g=>g.items).find(it=>it.id===currentView)?.label || '';
-  app.innerHTML = `
-    <div class="mobile-topbar">
-      <button class="hamburger-btn" id="hamburgerBtn">☰</button>
-      <div class="brand"><div class="brand-icon logo-img">${LOGO_SVG}</div><div class="brand-text">${currentLabel||'متابعة سيارات التوزيع'}</div></div>
-      <div style="width:38px"></div>
-    </div>
-    <div class="sidebar-overlay" id="sidebarOverlay"></div>
-    <aside class="sidebar" id="sidebarEl">
-      <div class="brand">
-        <div class="brand-icon logo-img">${LOGO_SVG}</div>
-        <div class="brand-text">متابعة سيارات<br>التوزيع</div>
-        <button class="mobile-close" id="sidebarCloseBtn">✕</button>
-      </div>
-      ${NAV.map(g=>{
-        const visibleItems = g.items.filter(it => !(it.adminOnly && !currentUser.isAdmin) && canAccess(it.id));
-        if(!visibleItems.length) return '';
-        return `
-        ${g.group?`<div class="nav-group-label">${g.group}</div>`:''}
-        ${visibleItems.map(it=>`
-          <button class="nav-btn ${currentView===it.id?'active':''}" data-nav="${it.id}">
-            <span class="nav-icon">${it.icon}</span>
-            <span>${it.label}</span>
-            ${it.badge && alertsCount>0 ? `<span class="nav-badge">${alertsCount}</span>`:''}
-          </button>
-        `).join('')}`;
-      }).join('')}
-      <hr class="sep">
-      <div class="mini-row" style="margin-bottom:8px">
-        <span>👤 ${esc(currentUser.username)}${currentUser.isAdmin?' (مدير)':''}</span>
-      </div>
-      <button class="nav-btn" data-nav="change-password"><span class="nav-icon">🔑</span><span>تغيير كلمة المرور</span></button>
-      <button class="nav-btn" id="installBtn"><span class="nav-icon">📲</span><span>تثبيت التطبيق</span></button>
-      <button class="nav-btn" id="logoutBtn"><span class="nav-icon">🚪</span><span>تسجيل خروج</span></button>
-    </aside>
-    <main class="main" id="mainContent"></main>
-  `;
-  const sidebarEl = document.getElementById('sidebarEl');
-  const overlayEl = document.getElementById('sidebarOverlay');
-  const openSidebar = ()=>{ sidebarEl.classList.add('open'); overlayEl.classList.add('open'); };
-  const closeSidebar = ()=>{ sidebarEl.classList.remove('open'); overlayEl.classList.remove('open'); };
-  document.getElementById('hamburgerBtn')?.addEventListener('click', openSidebar);
-  document.getElementById('sidebarCloseBtn')?.addEventListener('click', closeSidebar);
-  overlayEl.addEventListener('click', closeSidebar);
-  app.querySelectorAll('[data-nav]').forEach(b=>{
-    b.addEventListener('click', ()=>{ currentView = b.dataset.nav; closeSidebar(); renderApp(); });
+function missingReadingAlerts() {
+  const out = [], days = num(SETTINGS.missingReadingDays, 3), t = todayStr();
+  if (days <= 0) return out;
+  activeVehicles().forEach(v => {
+    const n = v.name || v.plateNumber;
+    const logs = vehicleLogsSorted(v.id);
+    if (!logs.length) { out.push({ level: 'warn', title: `السيارة "${n}" ما سُجّلت لها أي قراءة`, sub: 'سجّلي قراءة العداد الأولى' }); return; }
+    const since = daysBetween(logs[logs.length - 1].date, t);
+    if (since >= days) out.push({ level: since >= days * 2 ? 'danger' : 'warn', title: `السيارة "${n}" بدون قراءة من ${since} يوم`, sub: `آخر قراءة بتاريخ ${logs[logs.length - 1].date}` });
   });
-  const installBtn = document.getElementById('installBtn');
-  if(installBtn){ if(isStandalone()) installBtn.style.display='none'; else installBtn.addEventListener('click', installApp); }
-  document.getElementById('logoutBtn')?.addEventListener('click', ()=>{
-    currentUser = null; currentView = 'dashboard';
-    try{ localStorage.removeItem('fleet_uid'); }catch(_){}
-    renderApp();
-  });
-  renderView();
+  return out;
 }
+const allAlerts = () => [...licenseAlerts(), ...oilAlerts(), ...missingReadingAlerts()];
 
-function renderView(){
-  const main = document.getElementById('mainContent');
-  if(!canAccess(currentView)){
-    main.innerHTML = `<div class="panel"><div class="panel-title">🚫 غير مصرح لك بالوصول</div><p class="section-desc">ليس لديك صلاحية عرض هذه الصفحة. تواصل مع مدير النظام لطلب الصلاحية.</p></div>`;
-    return;
-  }
-  const renderers = {
-    'dashboard': renderDashboard,
-    'vehicles': renderVehicles,
-    'drivers-lines': renderDriversLines,
-    'expense-types': renderExpenseTypes,
-    'daily-log': renderDailyLog,
-    'expenses': renderExpenses,
-    'reports': renderReports,
-    'alerts': renderAlerts,
-    'import-export': renderImportExport,
-    'backup': renderBackup,
-    'users-manage': renderUsersManage,
-    'change-password': renderChangePassword,
+/* ================= CSV ================= */
+function toCSV(arr) {
+  if (!arr.length) return '';
+  const headers = Object.keys(arr[0]);
+  const cell = v => {
+    let s = v == null ? '' : String(v);
+    if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s;
+    if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    return s;
   };
-  (renderers[currentView] || renderDashboard)(main);
+  return '\uFEFF' + [headers.join(','), ...arr.map(r => headers.map(h => cell(r[h])).join(','))].join('\n');
+}
+function parseCSV(text) {
+  text = text.replace(/^\uFEFF/, '');
+  const firstLine = text.split(/\r?\n/)[0] || '';
+  const delim = (firstLine.includes(';') && !firstLine.includes(',')) ? ';' : ',';
+  const rows = []; let row = [], cur = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; }
+    else if (c === '"') q = true;
+    else if (c === delim) { row.push(cur); cur = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cur); cur = ''; if (row.some(x => x.trim() !== '')) rows.push(row); row = []; }
+    else cur += c;
+  }
+  row.push(cur); if (row.some(x => x.trim() !== '')) rows.push(row);
+  if (!rows.length) return [];
+  const headers = rows[0].map(h => h.trim());
+  return rows.slice(1).map(r => { const o = {}; headers.forEach((h, i) => o[h] = (r[i] || '').trim()); return o; });
+}
+function downloadFile(filename, content, mime = 'text/csv;charset=utf-8') {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+function normDate(s) {
+  s = (s || '').trim(); let y, m, d, mt;
+  if ((mt = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) { y = +mt[1]; m = +mt[2]; d = +mt[3]; }
+  else if ((mt = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/))) { d = +mt[1]; m = +mt[2]; y = +mt[3]; }
+  else return '';
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return '';
+  return y + '-' + pad2(m) + '-' + pad2(d);
 }
 
-/* ---------------- Login ---------------- */
-function renderLogin(app){
-  app.innerHTML = `
-    <div style="width:100%;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;">
-      <div style="max-width:380px;width:100%;">
-        ${dbError ? `
-        <div class="alert-item danger" style="margin-bottom:14px;align-items:flex-start;">
-          <span class="alert-icon">⛔</span>
-          <div>
-            <div class="alert-title">تعذر الاتصال بقاعدة البيانات (Firebase)</div>
-            <div class="alert-sub">على الأغلب صلاحيات Firestore لسه مقفولة، فأي مستخدم أو بيانات تضيفها بتضيع عند تحديث الصفحة. راجع Firestore Rules في Firebase Console وتأكد إنها بتسمح بالقراءة والكتابة.</div>
-          </div>
-        </div>` : ''}
-        <div class="panel">
-          <div style="text-align:center;margin-bottom:18px;">
-            <div class="brand-icon logo-img" style="margin:0 auto 10px;width:72px;height:72px;">${LOGO_SVG}</div>
-            <h2 style="margin:0;color:var(--primary-dark);font-size:17px;">نظام متابعة سيارات التوزيع</h2>
-            <p class="section-desc" style="margin:6px 0 0">سجّل الدخول للمتابعة</p>
-          </div>
-          <form id="loginForm">
-            <div class="field" style="margin-bottom:12px"><label>اسم المستخدم</label><input name="username" required autocomplete="username"></div>
-            <div class="field" style="margin-bottom:4px"><label>كلمة المرور</label><input type="password" name="password" required autocomplete="current-password"></div>
-            <div id="loginError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
-            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:10px;">دخول</button>
-          </form>
-          <div style="text-align:center;margin-top:14px;">
-            ${isStandalone()?'':'<button type="button" id="loginInstallBtn" class="btn btn-outline btn-sm" style="margin-bottom:10px">📲 تثبيت التطبيق</button><br>'}<button type="button" id="toggleDebugBtn" class="icon-btn" style="font-size:11px;color:var(--muted);">🔧 مشكلة في الدخول؟ اضغط هنا</button>
-          </div>
-          <div id="debugBox" style="display:none;margin-top:10px;padding:10px;background:#fbfdfc;border:1px dashed var(--border);border-radius:8px;font-size:11.5px;color:var(--muted);">
-            <div>الإصدار: <b>${APP_VERSION}</b><br>حالة الاتصال بقاعدة البيانات: <b style="color:${dbError?'var(--danger)':'var(--primary)'}">${dbError?'غير متصل ⛔':'متصل ✅'}</b></div>
-            <div style="margin-top:4px">عدد المستخدمين المُحمّلين: <b>${DEFS.users.length}</b></div>
-            <div style="margin-top:4px">أسماء المستخدمين الموجودة حالياً: <b>${DEFS.users.length? esc(DEFS.users.map(u=>u.username+(u.active===false?' (موقوف)':'')).join('، ')) : 'لا يوجد أي مستخدم محمّل'}</b></div>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-  document.getElementById('loginInstallBtn')?.addEventListener('click', installApp);
-  document.getElementById('toggleDebugBtn').addEventListener('click', ()=>{
-    const box = document.getElementById('debugBox');
-    box.style.display = box.style.display==='none' ? 'block' : 'none';
-  });
-  document.getElementById('loginForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const username = (fd.get('username')||'').trim();
-    const password = fd.get('password')||'';
-    const errEl = document.getElementById('loginError');
-    const hash = await hashPassword(password);
-    const user = DEFS.users.find(u=>u.username.toLowerCase()===username.toLowerCase() && u.active!==false);
-    if(!user || user.passwordHash !== hash){
-      errEl.textContent = 'اسم المستخدم أو كلمة المرور غير صحيحة';
-      return;
-    }
-    currentUser = { id:user.id, username:user.username, isAdmin:!!user.isAdmin, permissions:user.permissions||[] };
-    try{ localStorage.setItem('fleet_uid', user.id); }catch(_){}
-    currentView = 'dashboard';
-    renderApp();
+/* thumbnails: small so every vehicle document stays tiny */
+function fileToThumb(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 96, canvas = document.createElement('canvas');
+        canvas.width = size; canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const scale = Math.max(size / img.width, size / img.height);
+        const w = img.width * scale, h = img.height * scale;
+        ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.75));
+      };
+      img.onerror = reject;
+      img.src = reader.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
   });
 }
 
-/* ---------------- Change password (self) ---------------- */
-function renderChangePassword(main){
-  main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>🔑 تغيير كلمة المرور</h1><p>لحسابك الحالي: ${esc(currentUser.username)}</p></div></div>
-    <div class="panel" style="max-width:420px">
-      <form id="cpForm">
-        <div class="field" style="margin-bottom:12px"><label>كلمة المرور الحالية</label><input type="password" name="oldPassword" required></div>
-        <div class="field" style="margin-bottom:12px"><label>كلمة المرور الجديدة</label><input type="password" name="newPassword" required minlength="4"></div>
-        <div class="field" style="margin-bottom:4px"><label>تأكيد كلمة المرور الجديدة</label><input type="password" name="confirmPassword" required minlength="4"></div>
-        <div id="cpError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
-        <button type="submit" class="btn btn-primary" style="margin-top:8px">حفظ كلمة المرور</button>
-      </form>
-    </div>
-  `;
-  document.getElementById('cpForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const oldPw = fd.get('oldPassword'), newPw = fd.get('newPassword'), confirmPw = fd.get('confirmPassword');
-    const errEl = document.getElementById('cpError');
-    const user = DEFS.users.find(u=>u.id===currentUser.id);
-    const oldHash = await hashPassword(oldPw);
-    if(!user || user.passwordHash !== oldHash){ errEl.textContent = 'كلمة المرور الحالية غير صحيحة'; return; }
-    if(newPw !== confirmPw){ errEl.textContent = 'كلمة المرور الجديدة غير متطابقة'; return; }
-    user.passwordHash = await hashPassword(newPw);
-    await saveDefs();
-    toast('تم تغيير كلمة المرور بنجاح');
-    e.target.reset();
-  });
-}
-
-/* ---------------- Users management (admin only) ---------------- */
-function renderUsersManage(main){
-  const permItems = ALL_VIEW_IDS.filter(id=>id!=='dashboard' && id!=='users-manage' && id!=='change-password');
-  const labelOf = id => NAV.flatMap(g=>g.items).find(it=>it.id===id)?.label || id;
-  main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>👥 المستخدمون والصلاحيات</h1><p>إدارة حسابات الدخول وتحديد الصفحات المسموح بها لكل مستخدم</p></div></div>
-    <div class="panel">
-      <div class="panel-title">إضافة مستخدم جديد</div>
-      <form id="userForm">
-        <div class="form-grid">
-          <div class="field"><label>اسم المستخدم</label><input name="username" required></div>
-          <div class="field"><label>كلمة المرور</label><input type="password" name="password" required minlength="4"></div>
-          <div class="field chk" style="align-self:end"><label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" name="isAdmin" style="width:auto" id="isAdminChk"> مدير نظام (كل الصلاحيات)</label></div>
-        </div>
-        <hr class="sep">
-        <div id="permsWrap">
-          <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:8px">الصفحات المسموح الوصول إليها</label>
-          <div class="form-grid">
-            ${permItems.map(id=>`<label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="perm" value="${id}" style="width:auto"> ${esc(labelOf(id))}</label>`).join('')}
-          </div>
-        </div>
-        <div class="form-actions"><button type="submit" class="btn btn-primary">إضافة المستخدم</button></div>
-      </form>
-    </div>
-    <div class="panel">
-      <div class="panel-title">قائمة المستخدمين <span class="badge-count">${DEFS.users.length}</span></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>اسم المستخدم</th><th>النوع</th><th>الصلاحيات</th><th>الحالة</th><th></th></tr></thead>
-        <tbody>
-          ${DEFS.users.map(u=>`
-            <tr>
-              <td>${esc(u.username)}</td>
-              <td>${u.isAdmin?`<span class="pill pill-ok">مدير نظام</span>`:'مستخدم'}</td>
-              <td>${u.isAdmin?'الكل':(u.permissions||[]).map(labelOf).join('، ')||'-'}</td>
-              <td>${u.active===false?`<span class="pill pill-danger">موقوف</span>`:`<span class="pill pill-ok">نشط</span>`}</td>
-              <td style="display:flex;gap:4px;justify-content:center">
-                <button class="icon-btn" data-resetpw="${u.id}" title="إعادة تعيين كلمة المرور">🔑</button>
-                <button class="icon-btn" data-toggle="${u.id}" title="${u.active===false?'تفعيل':'إيقاف'}">${u.active===false?'▶️':'⏸️'}</button>
-                <button class="icon-btn" data-deluser="${u.id}" title="حذف">🗑️</button>
-              </td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table></div>
-    </div>
-  `;
-  document.getElementById('isAdminChk').addEventListener('change', e=>{
-    document.getElementById('permsWrap').style.display = e.target.checked ? 'none' : 'block';
-  });
-  document.getElementById('userForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const username = (fd.get('username')||'').trim();
-    if(DEFS.users.some(u=>u.username.toLowerCase()===username.toLowerCase())){ toast('اسم المستخدم موجود بالفعل'); return; }
-    const passwordHash = await hashPassword(fd.get('password'));
-    const isAdmin = fd.get('isAdmin')==='on';
-    const permissions = fd.getAll('perm');
-    DEFS.users.push({ id: uid(), username, passwordHash, isAdmin, permissions, active:true });
-    const ok = await saveDefs();
-    if(ok) toast('تم إضافة المستخدم وحفظه بنجاح');
-    else toast('⚠️ تم إضافة المستخدم محلياً فقط — لم يتم الحفظ في قاعدة البيانات، سيختفي عند تحديث الصفحة!');
-    renderView();
-  });
-  main.querySelectorAll('[data-deluser]').forEach(b=>b.addEventListener('click', async ()=>{
-    const targetId = b.dataset.deluser;
-    if(targetId===currentUser.id){ toast('لا يمكنك حذف حسابك الحالي'); return; }
-    const target = DEFS.users.find(u=>u.id===targetId);
-    const admins = DEFS.users.filter(u=>u.isAdmin && u.active!==false);
-    if(target?.isAdmin && admins.length<=1){ toast('لا يمكن حذف آخر حساب مدير في النظام'); return; }
-    if(!confirm('هل تريد حذف هذا المستخدم؟')) return;
-    DEFS.users = DEFS.users.filter(u=>u.id!==targetId);
-    await saveDefs(); toast('تم الحذف'); renderView();
-  }));
-  main.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click', async ()=>{
-    const target = DEFS.users.find(u=>u.id===b.dataset.toggle);
-    if(!target) return;
-    const admins = DEFS.users.filter(u=>u.isAdmin && u.active!==false);
-    if(target.isAdmin && target.active!==false && admins.length<=1){ toast('لا يمكن إيقاف آخر حساب مدير في النظام'); return; }
-    target.active = target.active===false ? true : false;
-    await saveDefs(); renderView();
-  }));
-  main.querySelectorAll('[data-resetpw]').forEach(b=>b.addEventListener('click', async ()=>{
-    const newPw = prompt('أدخل كلمة المرور الجديدة لهذا المستخدم (4 أحرف على الأقل):');
-    if(!newPw) return;
-    if(newPw.length<4){ toast('كلمة المرور قصيرة جداً'); return; }
-    const target = DEFS.users.find(u=>u.id===b.dataset.resetpw);
-    target.passwordHash = await hashPassword(newPw);
-    await saveDefs(); toast('تم تغيير كلمة المرور للمستخدم');
-  }));
-}
-
-
-/* ---------------- Dashboard ---------------- */
 function renderDashboard(main){
-  const totalVehicles = DEFS.vehicles.length;
+  const totalVehicles = activeVehicles().length;
   const monthPrefix = todayStr().slice(0,7);
   const monthLogs = MOV.dailyLogs.filter(l=>l.date.startsWith(monthPrefix));
   const monthKm = monthLogs.reduce((s,l)=>s+(Number(l.distance)||0),0);
@@ -655,7 +692,7 @@ function renderDashboard(main){
   const todayLogs = MOV.dailyLogs.filter(l=>l.date===todayStr()).length;
   const alerts = allAlerts();
 
-  const perVehicleKm = DEFS.vehicles.map(v=>({
+  const perVehicleKm = activeVehicles().map(v=>({
     name: v.name || v.plateNumber || 'سيارة',
     val: monthLogs.filter(l=>l.vehicleId===v.id).reduce((s,l)=>s+(Number(l.distance)||0),0)
   })).sort((a,b)=>b.val-a.val).slice(0,6);
@@ -737,174 +774,630 @@ function renderDashboard(main){
   main.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>{currentView=b.dataset.goto; renderApp();}));
 }
 
-/* ---------------- Vehicles (تعريفات) ---------------- */
-function renderVehicles(main){
+
+/* ================= NAV ================= */
+const NAV = [
+  { group: '', items: [{ id: 'dashboard', label: 'الرئيسية', icon: '🏠' }] },
+  { group: 'التعريفات', items: [
+    { id: 'vehicles', label: 'السيارات', icon: '🚗' },
+    { id: 'drivers-lines', label: 'السائقين وخطوط التوزيع', icon: '🧭' },
+    { id: 'expense-types', label: 'أنواع المصروفات', icon: '🏷️' },
+  ] },
+  { group: 'الحركة اليومية', items: [
+    { id: 'daily-log', label: 'القراءات اليومية', icon: '📋' },
+    { id: 'expenses', label: 'المصروفات', icon: '💰' },
+  ] },
+  { group: 'النظام', items: [
+    { id: 'reports', label: 'التقارير', icon: '📊' },
+    { id: 'alerts', label: 'التنبيهات', icon: '🔔', badge: true },
+    { id: 'import-export', label: 'استيراد وتصدير', icon: '📥' },
+    { id: 'backup', label: 'النسخ الاحتياطي', icon: '💾', adminOnly: true },
+  ] },
+  { group: 'الإدارة', items: [
+    { id: 'users-manage', label: 'المستخدمون والصلاحيات', icon: '👥', adminOnly: true },
+    { id: 'audit', label: 'سجل العمليات', icon: '🧾', adminOnly: true },
+  ] },
+];
+const ALL_ITEMS = NAV.flatMap(g => g.items);
+const ADMIN_ONLY = ALL_ITEMS.filter(i => i.adminOnly).map(i => i.id);
+const PERM_ITEMS = ALL_ITEMS.filter(i => i.id !== 'dashboard' && !i.adminOnly);
+const labelOf = id => (ALL_ITEMS.find(i => i.id === id) || {}).label || id;
+
+function canAccess(viewId) {
+  if (!currentUser) return false;
+  if (currentUser.mustChange) return viewId === 'change-password';
+  if (viewId === 'dashboard' || viewId === 'change-password') return true;
+  if (ADMIN_ONLY.includes(viewId)) return !!currentUser.isAdmin;
+  if (currentUser.isAdmin) return true;
+  return (currentUser.permissions || []).includes(viewId);
+}
+
+function renderApp() {
+  const app = document.getElementById('app');
+  if (!currentUser) {
+    if (firstRunAllowed) renderFirstRun(app); else renderLogin(app);
+    return;
+  }
+  if (currentUser.mustChange) currentView = 'change-password';
+  const alertsCount = allAlerts().length;
+  const currentLabel = labelOf(currentView);
+  app.innerHTML = `
+    <div class="mobile-topbar">
+      <button class="hamburger-btn" id="hamburgerBtn">☰</button>
+      <div class="brand"><div class="brand-icon logo-img">${LOGO_SVG}</div><div class="brand-text">${esc(currentLabel)}</div></div>
+      <div style="width:38px"></div>
+    </div>
+    <div class="sidebar-overlay" id="sidebarOverlay"></div>
+    <aside class="sidebar" id="sidebarEl">
+      <div class="brand">
+        <div class="brand-icon logo-img">${LOGO_SVG}</div>
+        <div class="brand-text">متابعة سيارات<br>التوزيع</div>
+        <button class="mobile-close" id="sidebarCloseBtn">✕</button>
+      </div>
+      ${NAV.map(g => {
+        const items = g.items.filter(it => canAccess(it.id));
+        if (!items.length) return '';
+        return `${g.group ? `<div class="nav-group-label">${g.group}</div>` : ''}
+        ${items.map(it => `<button class="nav-btn ${currentView === it.id ? 'active' : ''}" data-nav="${it.id}">
+            <span class="nav-icon">${it.icon}</span><span>${it.label}</span>
+            ${it.badge && alertsCount > 0 ? `<span class="nav-badge">${alertsCount}</span>` : ''}
+          </button>`).join('')}`;
+      }).join('')}
+      <hr class="sep">
+      <div class="mini-row" style="margin-bottom:8px"><span>👤 ${esc(currentUser.username)}${currentUser.isAdmin ? ' (مدير)' : ''}</span></div>
+      <button class="nav-btn" data-nav="change-password"><span class="nav-icon">🔑</span><span>تغيير كلمة المرور</span></button>
+      <button class="nav-btn" id="installBtn"><span class="nav-icon">📲</span><span>تثبيت التطبيق</span></button>
+      <button class="nav-btn" id="logoutBtn"><span class="nav-icon">🚪</span><span>تسجيل خروج</span></button>
+    </aside>
+    <main class="main" id="mainContent"></main>
+  `;
+  const sidebarEl = document.getElementById('sidebarEl'), overlayEl = document.getElementById('sidebarOverlay');
+  const openSidebar = () => { sidebarEl.classList.add('open'); overlayEl.classList.add('open'); };
+  const closeSidebar = () => { sidebarEl.classList.remove('open'); overlayEl.classList.remove('open'); };
+  document.getElementById('hamburgerBtn').addEventListener('click', openSidebar);
+  document.getElementById('sidebarCloseBtn').addEventListener('click', closeSidebar);
+  overlayEl.addEventListener('click', closeSidebar);
+  app.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => {
+    currentView = b.dataset.nav; editing.vehicle = editing.log = editing.expense = editing.user = null; closeSidebar(); renderApp();
+  }));
+  const installBtn = document.getElementById('installBtn');
+  if (isStandalone()) installBtn.style.display = 'none'; else installBtn.addEventListener('click', installApp);
+  document.getElementById('logoutBtn').addEventListener('click', () => { secureSignOut(); });
+  renderView();
+}
+
+function renderView() {
+  const main = document.getElementById('mainContent');
+  formDirty = false;
+  if (!canAccess(currentView)) {
+    main.innerHTML = `<div class="panel"><div class="panel-title">🚫 غير مصرح لك بالوصول</div><p class="section-desc">ليس لديك صلاحية عرض هذه الصفحة. تواصل مع مدير النظام.</p></div>`;
+    return;
+  }
+  const renderers = {
+    'dashboard': renderDashboard, 'vehicles': renderVehicles, 'drivers-lines': renderDriversLines,
+    'expense-types': renderExpenseTypes, 'daily-log': renderDailyLog, 'expenses': renderExpenses,
+    'reports': renderReports, 'alerts': renderAlerts, 'import-export': renderImportExport,
+    'backup': renderBackup, 'users-manage': renderUsersManage, 'audit': renderAudit,
+    'change-password': renderChangePassword,
+  };
+  (renderers[currentView] || renderDashboard)(main);
+}
+
+/* ================= LOGIN / FIRST RUN ================= */
+/* ================= AUTH (Firebase Authentication, username + password) ================= */
+/* The person types a username; the app turns it into a hidden e-mail address: u<hash>@fleet.local */
+const hashName = async u => (await sha256(String(u).trim().toLowerCase())).slice(0, 24);
+const emailFor = (h, rev) => `u${h}${rev ? '.' + rev : ''}@fleet.local`;
+let authBusy = false, pendingMustChange = false, loginNote = '';
+const weakPw = pw => pw === 'admin123' || pw.length < MIN_PW;
+
+let secAuth = null;
+async function createAuthAccount(h, pw, startRev = 0) {
+  if (!secAuth) secAuth = getAuth(initializeApp(firebaseConfig, 'secondary'));
+  for (let rev = startRev; rev < startRev + 8; rev++) {
+    const email = emailFor(h, rev);
+    try {
+      const c = await createUserWithEmailAndPassword(secAuth, email, pw);
+      await signOut(secAuth);
+      return { uid: c.user.uid, email, rev };
+    } catch (e) { if (e.code === 'auth/email-already-in-use') continue; throw e; }
+  }
+  throw new Error('تعذر إنشاء الحساب — جرّبي اسم مستخدم تاني');
+}
+const isNetErr = e => /unavailable|network|offline/i.test(String((e && e.code) || '') + ' ' + String((e && e.message) || ''));
+async function createOrSignIn(email, pw) {
+  // an earlier attempt may have created the account and then failed (e.g. server rules not updated yet): same person, same password
+  try { return await createUserWithEmailAndPassword(auth, email, pw); }
+  catch (e) { if (e.code === 'auth/email-already-in-use') return await signInWithEmailAndPassword(auth, email, pw); throw e; }
+}
+const reloadApp = () => (window.__reload ? window.__reload() : location.reload());
+async function wipeLocalData() {
+  window.__wiping = true;
+  try { detachListeners(); } catch (_) { }
+  try { await terminate(db); await clearIndexedDbPersistence(db); } catch (e) { console.warn('device cache wipe failed', e); }
+  try { localStorage.clear(); } catch (_) { }
+  reloadApp();
+}
+// returns false only when the person chose to stay signed in
+async function secureSignOut(opts = {}) {
+  const { interactive = true, note = '' } = opts;
+  if (window.__wiping) return true;
+  // 1) queued writes must reach the server BEFORE we sign out (the strict rules would reject them afterwards)
+  let synced = true;
+  try { synced = await Promise.race([waitForPendingWrites(db).then(() => true), new Promise(r => setTimeout(() => r(false), window.__SYNC_WAIT || 8000))]); }
+  catch (_) { synced = false; }
+  if (!synced && interactive && !confirm('فيه تغييرات لسه ما اترفعتش للسيرفر (النت ضعيف أو مقطوع). لو خرجتي دلوقتي هتضيع. تخرجي برضه؟')) return false;
+  if (note) { try { sessionStorage.setItem('fleet_note', note); } catch (_) { } }
+  try { localStorage.setItem('fleet_wipe', '1'); } catch (_) { }
+  try { await signOut(auth); } catch (_) { }
+  await wipeLocalData();
+  return true;
+}
+const authMsg = e => {
+  const c = e && e.code || '';
+  if (c === 'permission-denied') return 'قواعد Firestore على السيرفر لسه قديمة — انشري قواعد التحويل (firestore.transition.rules) الأول وجرّبي تاني';
+  if (c === 'auth/operation-not-allowed') return 'لازم تفعّلي Email/Password من Firebase Console ← Authentication ← Sign-in method';
+  if (c === 'auth/network-request-failed') return 'مفيش اتصال بالإنترنت';
+  if (c === 'auth/too-many-requests') return 'محاولات كتير — استني شوية وجرّبي تاني';
+  if (c === 'auth/weak-password') return 'كلمة المرور ضعيفة';
+  return (e && e.message) || String(e);
+};
+
+/* users created before Firebase Authentication are moved over automatically on their first login */
+async function legacyLogin(username, pw, h) {
+  let legacy = null;
+  try {
+    const snap = await getDocs(collection(db, COL_PREFIX + 'users'));
+    snap.forEach(d => { const u = d.data(); if (!u.emailKey && String(u.username || '').toLowerCase() === username.toLowerCase() && u.active !== false) legacy = u; });
+  } catch (e) { return isNetErr(e) ? { err: 'مفيش اتصال بالإنترنت — أول دخول على جهاز جديد محتاج نت.' } : { bad: true }; }
+  if (!legacy || !(await checkPw(legacy, pw))) return { bad: true };
+  if (pw.length < 6) return { err: 'كلمة المرور قصيرة — اطلبي من المدير يعيّن لك كلمة جديدة.' };
+  const email = emailFor(h, 0);
+  let cred;
+  try { cred = await createOrSignIn(email, pw); }
+  catch (e) {
+    if (e.code === 'auth/invalid-credential' || e.code === 'auth/wrong-password') return { err: 'الحساب اتعمل قبل كده بكلمة مرور تانية — اطلبي من المدير يعيّن لك كلمة جديدة (🔑).' };
+    return { err: authMsg(e) };
+  }
+  const uid = cred.user.uid;
+  const nu = { id: uid, username: legacy.username, isAdmin: !!legacy.isAdmin, permissions: legacy.permissions || [], active: true, emailKey: email, rev: 0, mustChange: weakPw(pw), migratedFrom: legacy.id, createdAt: legacy.createdAt || new Date().toISOString(), createdBy: legacy.createdBy || 'migration' };
+  try {
+    const b = writeBatch(db);
+    b.set(doc(db, COL_PREFIX + 'users', uid), nu);
+    b.set(doc(db, 'fleet_usernames', h), { email, uid });
+    b.delete(doc(db, COL_PREFIX + 'users', legacy.id));
+    await b.commit();
+  } catch (e) { const m = 'تعذر ترحيل الحساب: ' + authMsg(e); loginNote = m; await signOut(auth); return { err: m }; }
+  return { migrated: true };
+}
+
+async function doLogin(username, pw) {
+  const h = await hashName(username);
+  pendingMustChange = weakPw(pw);
+  try { localStorage.setItem('fleet_login_at', String(Date.now())); } catch (_) { }
+  let email = null, lookupFailed = false;
+  try { const m = await getDoc(doc(db, 'fleet_usernames', h)); if (m.exists()) email = m.data().email; } catch (e) { lookupFailed = isNetErr(e); }
+  if (!email && lookupFailed) { pendingMustChange = false; return { err: 'مفيش اتصال بالإنترنت — أول دخول على جهاز جديد محتاج نت.' }; }
+  if (email) {
+    try { await signInWithEmailAndPassword(auth, email, pw); return { ok: true }; }
+    catch (e) {
+      pendingMustChange = false;
+      if (e.code === 'auth/too-many-requests' || e.code === 'auth/network-request-failed') return { err: authMsg(e) };
+      return { bad: true };
+    }
+  }
+  authBusy = true;
+  const r = await legacyLogin(username, pw, h);
+  authBusy = false;
+  if (r.migrated) { await handleSignedIn(auth.currentUser); return { ok: true }; }
+  pendingMustChange = false;
+  return r;
+}
+
+const loginAttempts = {};
+function renderLogin(app) {
+  app.innerHTML = `
+    <div style="width:100%;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;">
+      <div style="max-width:380px;width:100%;">
+        ${dbError ? `<div class="alert-item danger" style="margin-bottom:14px;align-items:flex-start;">
+          <span class="alert-icon">⛔</span>
+          <div><div class="alert-title">تعذر الاتصال بقاعدة البيانات</div>
+          <div class="alert-sub">${esc(dbError)}</div>
+          <button class="btn btn-outline btn-sm" id="retryBtn" style="margin-top:8px">إعادة المحاولة</button></div></div>` : ''}
+        ${loginNote ? `<div class="alert-item warn" style="margin-bottom:14px"><span class="alert-icon">⚠️</span><div class="alert-title">${esc(loginNote)}</div></div>` : ''}
+        <div class="panel">
+          <div style="text-align:center;margin-bottom:18px;">
+            <div class="brand-icon logo-img" style="margin:0 auto 10px;width:72px;height:72px;">${LOGO_SVG}</div>
+            <h2 style="margin:0;color:var(--primary-dark);font-size:17px;">نظام متابعة سيارات التوزيع</h2>
+            <p class="section-desc" style="margin:6px 0 0">سجّل الدخول للمتابعة</p>
+          </div>
+          <form id="loginForm">
+            <div class="field" style="margin-bottom:12px"><label>اسم المستخدم</label><input name="username" required autocomplete="username"></div>
+            <div class="field" style="margin-bottom:4px"><label>كلمة المرور</label><input type="password" name="password" required autocomplete="current-password"></div>
+            <div id="loginError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:10px;">دخول</button>
+          </form>
+          <div style="text-align:center;margin-top:14px;">
+            ${isStandalone() ? '' : '<button type="button" id="loginInstallBtn" class="btn btn-outline btn-sm" style="margin-bottom:10px">📲 تثبيت التطبيق</button><br>'}
+            <span style="font-size:11px;color:var(--muted)">الإصدار ${APP_VERSION} — ${dbError ? 'غير متصل ⛔' : 'متصل ✅'}</span>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('retryBtn')?.addEventListener('click', () => location.reload());
+  document.getElementById('loginInstallBtn')?.addEventListener('click', installApp);
+  document.getElementById('loginForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), username = (fd.get('username') || '').trim(), password = fd.get('password') || '';
+    const errEl = document.getElementById('loginError'), btn = e.target.querySelector('button[type=submit]'), key = username.toLowerCase();
+    const a = loginAttempts[key] || (loginAttempts[key] = { n: 0, until: 0 });
+    if (a.until > Date.now()) { errEl.textContent = `محاولات كتير غلط — جرّبي بعد ${Math.ceil((a.until - Date.now()) / 1000)} ثانية`; return; }
+    btn.disabled = true; errEl.textContent = ''; loginNote = '';
+    const res = await doLogin(username, password);
+    btn.disabled = false;
+    if (res.ok) { a.n = 0; return; }
+    if (res.bad && ++a.n >= 5) { a.n = 0; a.until = Date.now() + 60000; }
+    errEl.textContent = res.err || 'اسم المستخدم أو كلمة المرور غير صحيحة';
+  });
+}
+
+function renderFirstRun(app) {
+  app.innerHTML = `
+    <div style="width:100%;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;">
+      <div class="panel" style="max-width:400px;width:100%;">
+        <div style="text-align:center;margin-bottom:16px;">
+          <div class="brand-icon logo-img" style="margin:0 auto 10px;width:72px;height:72px;">${LOGO_SVG}</div>
+          <h2 style="margin:0;color:var(--primary-dark);font-size:17px;">إعداد النظام لأول مرة</h2>
+          <p class="section-desc" style="margin:6px 0 0">أنشئي حساب مدير النظام (مفيش كلمة مرور افتراضية)</p>
+        </div>
+        <form id="firstForm">
+          <div class="field" style="margin-bottom:12px"><label>اسم المستخدم</label><input name="username" required></div>
+          <div class="field" style="margin-bottom:12px"><label>كلمة المرور (${MIN_PW} أحرف على الأقل)</label><input type="password" name="password" required minlength="${MIN_PW}"></div>
+          <div class="field"><label>تأكيد كلمة المرور</label><input type="password" name="confirm" required minlength="${MIN_PW}"></div>
+          <div id="firstError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
+          <button class="btn btn-primary" style="width:100%;justify-content:center">إنشاء الحساب</button>
+        </form>
+      </div>
+    </div>`;
+  document.getElementById('firstForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), err = document.getElementById('firstError');
+    const pw = fd.get('password'), username = (fd.get('username') || '').trim();
+    if (pw !== fd.get('confirm')) { err.textContent = 'كلمتا المرور غير متطابقتين'; return; }
+    if (weakPw(pw)) { err.textContent = 'كلمة المرور ضعيفة'; return; }
+    authBusy = true;
+    let uid;
+    try {
+      const h = await hashName(username), email = emailFor(h, 0);
+      const cred = await createOrSignIn(email, pw);
+      uid = cred.user.uid;
+      await runTransaction(db, async tx => {
+        const initRef = doc(db, 'fleet_meta', 'init');
+        if ((await tx.get(initRef)).exists()) throw new Error('already-initialized');
+        tx.set(initRef, { at: new Date().toISOString(), by: 'setup' });
+        tx.set(doc(db, COL_PREFIX + 'users', uid), { id: uid, username, isAdmin: true, permissions: PERM_ITEMS.map(i => i.id), active: true, emailKey: email, rev: 0, mustChange: false, createdAt: new Date().toISOString(), createdBy: 'setup' });
+        tx.set(doc(db, 'fleet_usernames', h), { email, uid });
+      });
+    } catch (ex) {
+      authBusy = false;
+      try { await signOut(auth); } catch (_) { }
+      if (ex.message === 'already-initialized') { err.textContent = 'النظام اتهيّأ بالفعل من جهاز تاني — سجّلي الدخول.'; firstRunAllowed = false; setTimeout(renderApp, 1500); }
+      else err.textContent = 'تعذر الإنشاء: ' + authMsg(ex);
+      return;
+    }
+    authBusy = false; firstRunAllowed = false;
+    try { localStorage.setItem('fleet_login_at', String(Date.now())); } catch (_) { }
+    await handleSignedIn(auth.currentUser);
+  });
+}
+
+async function repairChains() {
+  if (repaired) return;
+  repaired = true;
+  let changed = false;
+  DEFS.vehicles.forEach(v => {
+    const before = JSON.stringify(MOV.dailyLogs.filter(l => l.vehicleId === v.id));
+    recalcLogs(v.id);
+    if (before !== JSON.stringify(MOV.dailyLogs.filter(l => l.vehicleId === v.id))) changed = true;
+  });
+  if (changed) await saveMov();
+}
+
+/* ================= PASSWORD / USERS ================= */
+function renderChangePassword(main) {
+  main.innerHTML = `
+    <div class="topbar"><div class="welcome"><h1>🔑 تغيير كلمة المرور</h1><p>لحسابك الحالي: ${esc(currentUser.username)}</p></div></div>
+    ${currentUser.mustChange ? `<div class="alert-item danger"><span class="alert-icon">⚠️</span><div><div class="alert-title">لازم تغيّري كلمة المرور الآن</div><div class="alert-sub">كلمة المرور الحالية مؤقتة أو ضعيفة (أقل من ${MIN_PW} أحرف). مش هتقدري تستخدمي النظام قبل التغيير.</div></div></div>` : ''}
+    <div class="panel" style="max-width:420px">
+      <form id="cpForm">
+        <div class="field" style="margin-bottom:12px"><label>كلمة المرور الحالية</label><input type="password" name="oldPassword" required autocomplete="current-password"></div>
+        <div class="field" style="margin-bottom:12px"><label>كلمة المرور الجديدة (${MIN_PW} أحرف على الأقل)</label><input type="password" name="newPassword" required minlength="${MIN_PW}" autocomplete="new-password"></div>
+        <div class="field" style="margin-bottom:4px"><label>تأكيد كلمة المرور الجديدة</label><input type="password" name="confirmPassword" required minlength="${MIN_PW}" autocomplete="new-password"></div>
+        <div id="cpError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
+        <button type="submit" class="btn btn-primary" style="margin-top:8px">حفظ كلمة المرور</button>
+      </form>
+    </div>`;
+  document.getElementById('cpForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), errEl = document.getElementById('cpError');
+    const op = fd.get('oldPassword'), np = fd.get('newPassword');
+    if (np !== fd.get('confirmPassword')) { errEl.textContent = 'كلمة المرور الجديدة غير متطابقة'; return; }
+    if (weakPw(np) || np === op) { errEl.textContent = 'كلمة المرور ضعيفة أو نفس القديمة'; return; }
+    try { await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(auth.currentUser.email, op)); }
+    catch (_) { errEl.textContent = 'كلمة المرور الحالية غير صحيحة'; return; }
+    try { await updatePassword(auth.currentUser, np); } catch (ex) { errEl.textContent = authMsg(ex); return; }
+    await setDoc(doc(db, COL_PREFIX + 'users', currentUser.id), { mustChange: false }, { merge: true });
+    await logAudit('update', 'users', 'تغيير كلمة مرور: ' + currentUser.username);
+    currentUser.mustChange = false;
+    toast('تم تغيير كلمة المرور بنجاح');
+    currentView = 'dashboard'; renderApp();
+  });
+}
+
+function renderUsersManage(main) {
+  const eu = editing.user ? DEFS.users.find(u => u.id === editing.user) : null;
+  const u0 = eu || { permissions: [] };
+  const legacyCount = DEFS.users.filter(u => !u.emailKey).length;
+  main.innerHTML = `
+    <div class="topbar"><div class="welcome"><h1>👥 المستخدمون والصلاحيات</h1><p>الدخول بحسابات Firebase Authentication — وكل صلاحية بتتفحص على السيرفر كمان</p></div></div>
+    ${legacyCount ? `<div class="alert-item danger"><span class="alert-icon">⏳</span><div><div class="alert-title">${legacyCount} مستخدم لسه ما اتنقلوش — المرحلة الانتقالية شغالة</div><div class="alert-sub">البيانات في الفترة دي لسه مفتوحة زي النسخة اللي قبلها، والقواعد الانتقالية بتنتهي لوحدها وتقفل (حد أقصى 48 ساعة من نشرها). كل مستخدم بيتنقل أول ما يسجّل دخول (علامة "قديم"). اللي يفضل "قديم" بعد الانتهاء هتعيّني له كلمة جديدة بزر 🔑. لما العدّاد يوصل صفر انشري القواعد المقفولة.</div></div></div>` : ''}
+    <div class="panel"><div class="panel-title">جاهزية قفل القواعد <button class="btn btn-outline btn-sm" id="readyBtn">فحص الآن</button></div><div id="readyOut" class="section-desc" style="margin:0">اضغطي "فحص الآن" قبل نشر firestore.rules.</div></div>
+    <div class="panel">
+      <div class="panel-title">${eu ? 'تعديل المستخدم: ' + esc(eu.username) : 'إضافة مستخدم جديد'}</div>
+      <form id="userForm">
+        <div class="form-grid">
+          <div class="field"><label>اسم المستخدم</label><input name="username" required value="${esc(u0.username || '')}" ${eu ? 'readonly' : ''}></div>
+          ${eu ? '' : `<div class="field"><label>كلمة مرور مؤقتة (${MIN_PW} أحرف على الأقل)</label><input type="password" name="password" required minlength="${MIN_PW}" autocomplete="new-password"><div class="file-note">المستخدم هيتطلب منه يغيّرها أول دخول</div></div>`}
+          <div class="field chk" style="align-self:end"><label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" name="isAdmin" style="width:auto" id="isAdminChk" ${u0.isAdmin ? 'checked' : ''}> مدير نظام (كل الصلاحيات)</label></div>
+        </div>
+        <hr class="sep">
+        <div id="permsWrap" style="display:${u0.isAdmin ? 'none' : 'block'}">
+          <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:8px">الصفحات المسموح الوصول إليها</label>
+          <div class="form-grid">${PERM_ITEMS.map(it => `<label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="perm" value="${it.id}" style="width:auto" ${(u0.permissions || []).includes(it.id) ? 'checked' : ''}> ${esc(it.label)}</label>`).join('')}</div>
+        </div>
+        <div id="userError" style="color:var(--danger);font-size:12px;margin:8px 0;"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">${eu ? 'حفظ التعديل' : 'إضافة المستخدم'}</button>
+          ${eu ? '<button type="button" class="btn btn-outline" id="cancelEdit">إلغاء</button>' : ''}
+        </div>
+      </form>
+    </div>
+    <div class="panel">
+      <div class="panel-title">قائمة المستخدمين <span class="badge-count">${DEFS.users.length}</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>اسم المستخدم</th><th>النوع</th><th>الصلاحيات</th><th>الحالة</th><th></th></tr></thead>
+        <tbody>${DEFS.users.map(u => `<tr>
+          <td>${esc(u.username)}${u.emailKey ? '' : ' <span class="pill pill-warn">قديم</span>'}${u.mustChange ? ' <span class="pill pill-warn">لازم يغيّر كلمته</span>' : ''}</td>
+          <td>${u.isAdmin ? '<span class="pill pill-ok">مدير نظام</span>' : 'مستخدم'}</td>
+          <td style="white-space:normal">${u.isAdmin ? 'الكل' : esc((u.permissions || []).map(labelOf).join('، ')) || '-'}</td>
+          <td>${u.active === false ? '<span class="pill pill-danger">موقوف</span>' : '<span class="pill pill-ok">نشط</span>'}</td>
+          <td style="white-space:nowrap">
+            <button class="icon-btn" data-edit="${u.id}" title="تعديل الصلاحيات">✏️</button>
+            <button class="icon-btn" data-resetpw="${u.id}" title="تعيين كلمة مرور جديدة">🔑</button>
+            <button class="icon-btn" data-toggle="${u.id}" title="${u.active === false ? 'تفعيل' : 'إيقاف'}">${u.active === false ? '▶️' : '⏸️'}</button>
+            <button class="icon-btn" data-deluser="${u.id}" title="حذف">🗑️</button>
+          </td></tr>`).join('')}</tbody>
+      </table></div>
+    </div>`;
+  document.getElementById('readyBtn').addEventListener('click', async () => {
+    const out = document.getElementById('readyOut'); out.textContent = 'جارِ الفحص...';
+    const legacy = DEFS.users.filter(u => !u.emailKey).length;
+    let initOk = false; try { initOk = (await getDocFromServer(doc(db, 'fleet_meta', 'init'))).exists(); } catch (_) { }
+    const admins = DEFS.users.filter(u => u.isAdmin && u.active !== false && u.emailKey).length;
+    const rows = [[legacy === 0, legacy ? `لسه ${legacy} مستخدم "قديم"` : 'عدّاد "قديم" = 0'],
+      [initOk, initOk ? 'علامة fleet_meta/init موجودة' : 'علامة fleet_meta/init مش موجودة — وقّفي'],
+      [admins >= 1, admins >= 1 ? `${admins} مدير نشط بحساب جديد` : 'مفيش مدير نشط بحساب جديد — وقّفي']];
+    const all = rows.every(r => r[0]);
+    out.innerHTML = rows.map(r => `<div>${r[0] ? '✅' : '❌'} ${esc(r[1])}</div>`).join('') +
+      `<div style="margin-top:8px;font-weight:700;color:${all ? 'var(--primary-dark)' : 'var(--danger)'}">${all ? 'جاهز. انشري القواعد المقفولة وجرّبي فورًا بحساب مش مدير، وإيدك على Rollback.' : 'مش جاهز — متنشريش القواعد المقفولة دلوقتي.'}</div>`;
+  });
+  const activeAdmins = () => DEFS.users.filter(u => u.isAdmin && u.active !== false);
+  document.getElementById('isAdminChk').addEventListener('change', e => { document.getElementById('permsWrap').style.display = e.target.checked ? 'none' : 'block'; });
+  document.getElementById('cancelEdit')?.addEventListener('click', () => { editing.user = null; renderView(); });
+  document.getElementById('userForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target), username = (fd.get('username') || '').trim(), pw = fd.get('password') || '';
+    const isAdmin = fd.get('isAdmin') === 'on', permissions = fd.getAll('perm'), errEl = document.getElementById('userError'), btn = e.target.querySelector('button[type=submit]');
+    errEl.textContent = '';
+    if (eu) {
+      if (eu.isAdmin && !isAdmin && activeAdmins().length <= 1) { errEl.textContent = 'لا يمكن سحب صلاحية آخر مدير'; return; }
+      eu.isAdmin = isAdmin; eu.permissions = permissions;
+      editing.user = null; await saveDefs(); await logAudit('update', 'users', 'تعديل صلاحيات: ' + eu.username);
+      toast('تم حفظ التعديل'); renderView(); return;
+    }
+    if (weakPw(pw)) { errEl.textContent = 'كلمة المرور ضعيفة (' + MIN_PW + ' أحرف على الأقل)'; return; }
+    if (DEFS.users.some(u => (u.username || '').toLowerCase() === username.toLowerCase())) { errEl.textContent = 'اسم المستخدم موجود بالفعل'; return; }
+    btn.disabled = true;
+    try {
+      const h = await hashName(username);
+      try { if ((await getDoc(doc(db, 'fleet_usernames', h))).exists()) { errEl.textContent = 'اسم المستخدم موجود بالفعل'; btn.disabled = false; return; } } catch (_) { }
+      const acct = await createAuthAccount(h, pw);
+      await setDoc(doc(db, 'fleet_usernames', h), { email: acct.email, uid: acct.uid });
+      DEFS.users.push(stamp({ id: acct.uid, username, isAdmin, permissions, active: true, emailKey: acct.email, rev: acct.rev, mustChange: true }, true));
+      await saveDefs(); await logAudit('create', 'users', 'إضافة مستخدم: ' + username);
+      toast('تم إضافة المستخدم');
+    } catch (ex) { errEl.textContent = authMsg(ex); btn.disabled = false; return; }
+    renderView();
+  });
+  main.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => { editing.user = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+  main.querySelectorAll('[data-deluser]').forEach(b => b.addEventListener('click', async () => {
+    const t = DEFS.users.find(u => u.id === b.dataset.deluser); if (!t) return;
+    if (t.id === currentUser.id) { toast('لا يمكنك حذف حسابك الحالي'); return; }
+    if (t.isAdmin && t.active !== false && activeAdmins().length <= 1) { toast('لا يمكن حذف آخر مدير'); return; }
+    if (!confirm('حذف المستخدم ' + t.username + '؟')) return;
+    DEFS.users = DEFS.users.filter(u => u.id !== t.id);
+    await saveDefs();
+    if (t.emailKey) { try { await deleteDoc(doc(db, 'fleet_usernames', await hashName(t.username))); } catch (_) { } }
+    await logAudit('delete', 'users', 'حذف مستخدم: ' + t.username); toast('تم الحذف'); renderView();
+  }));
+  main.querySelectorAll('[data-toggle]').forEach(b => b.addEventListener('click', async () => {
+    const t = DEFS.users.find(u => u.id === b.dataset.toggle); if (!t) return;
+    if (t.id === currentUser.id) { toast('لا يمكنك إيقاف حسابك الحالي'); return; }
+    if (t.isAdmin && t.active !== false && activeAdmins().length <= 1) { toast('لا يمكن إيقاف آخر مدير'); return; }
+    t.active = t.active === false;
+    await saveDefs(); await logAudit('update', 'users', (t.active ? 'تفعيل ' : 'إيقاف ') + t.username); renderView();
+  }));
+  /* a password can't be set from the browser for someone else, so a reset = a fresh account behind the same username */
+  main.querySelectorAll('[data-resetpw]').forEach(b => b.addEventListener('click', async () => {
+    const t = DEFS.users.find(u => u.id === b.dataset.resetpw); if (!t) return;
+    if (t.id === currentUser.id) { toast('لحسابك استخدمي "تغيير كلمة المرور" من القائمة'); return; }
+    const pw = prompt('كلمة مرور مؤقتة جديدة لـ ' + t.username + ' (' + MIN_PW + ' أحرف على الأقل):');
+    if (!pw) return;
+    if (weakPw(pw)) { toast('كلمة المرور ضعيفة'); return; }
+    try {
+      const h = await hashName(t.username);
+      const acct = await createAuthAccount(h, pw, t.emailKey ? (t.rev || 0) + 1 : 0);
+      const nu = { ...t, id: acct.uid, emailKey: acct.email, rev: acct.rev, mustChange: true };
+      delete nu.salt; delete nu.passwordHash;
+      DEFS.users = DEFS.users.filter(u => u.id !== t.id); DEFS.users.push(stamp(nu, false));
+      await setDoc(doc(db, 'fleet_usernames', h), { email: acct.email, uid: acct.uid });
+      await saveDefs(); await logAudit('update', 'users', 'تعيين كلمة مرور جديدة: ' + t.username);
+      toast('تم تعيين كلمة المرور — المستخدم هيغيّرها أول دخول'); renderView();
+    } catch (ex) { toast('تعذر: ' + authMsg(ex)); }
+  }));
+}
+
+/* ================= VEHICLES ================= */
+const opts = (list, sel, label) => list.map(x => `<option value="${esc(x.id)}" ${x.id === sel ? 'selected' : ''}>${esc(label(x))}</option>`).join('');
+const normPlate = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+
+function renderVehicles(main) {
+  const ev = editing.vehicle ? vehicleById(editing.vehicle) : null;
+  const v = ev || {};
   main.innerHTML = `
     <div class="topbar"><div class="welcome"><h1>🚗 تعريفات السيارات</h1><p>بيانات سيارات التوزيع والسائقين المرتبطين بها</p></div></div>
     <div class="panel">
-      <div class="panel-title">إضافة سيارة جديدة</div>
+      <div class="panel-title">${ev ? 'تعديل السيارة' : 'إضافة سيارة جديدة'}</div>
       <form id="vehicleForm">
         <div class="form-grid">
-          <div class="field"><label>الكود</label><input name="code" required value="${nextCode('vehicles')}"></div>
-          <div class="field"><label>الاسم</label><input name="name" required placeholder="اسم السيارة"></div>
-          <div class="field"><label>رقم السيارة</label><input name="plateNumber" required></div>
-          <div class="field"><label>نوع السيارة</label><input name="vType"></div>
-          <div class="field"><label>لون السيارة</label><input name="color"></div>
-          <div class="field"><label>موديل السيارة</label><input name="model"></div>
-          <div class="field"><label>تاريخ الترخيص</label><input type="date" name="licenseDate"></div>
-          <div class="field"><label>خط التوزيع</label>
-            <select name="lineId"><option value="">— بدون —</option>${DEFS.lines.map(l=>`<option value="${l.id}">${esc(l.name)}</option>`).join('')}</select>
-          </div>
-          <div class="field"><label>تاريخ التعيين</label><input type="date" name="assignDate"></div>
-          <div class="field"><label>اسم السائق</label>
-            <select name="driverId"><option value="">— بدون —</option>${DEFS.drivers.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
-          </div>
-          <div class="field"><label>اسم الموزع</label><input name="distributorName"></div>
-          <div class="field"><label>صورة السيارة</label><input type="file" name="photo" accept="image/*"><div class="file-note">اختياري — سيتم تصغير الصورة تلقائياً</div></div>
+          <div class="field"><label>الكود</label><input name="code" required value="${esc(ev ? v.code : nextCode('vehicles'))}"></div>
+          <div class="field"><label>الاسم</label><input name="name" required value="${esc(v.name || '')}"></div>
+          <div class="field"><label>رقم السيارة</label><input name="plateNumber" required value="${esc(v.plateNumber || '')}"></div>
+          <div class="field"><label>نوع السيارة</label><input name="vType" value="${esc(v.vType || '')}"></div>
+          <div class="field"><label>لون السيارة</label><input name="color" value="${esc(v.color || '')}"></div>
+          <div class="field"><label>موديل السيارة</label><input name="model" value="${esc(v.model || '')}"></div>
+          <div class="field"><label>تاريخ الترخيص (تاريخ الانتهاء)</label><input type="date" name="licenseDate" value="${esc(v.licenseDate || '')}"></div>
+          <div class="field"><label>خط التوزيع</label><select name="lineId"><option value="">— بدون —</option>${opts(DEFS.lines, v.lineId, l => l.name)}</select></div>
+          <div class="field"><label>تاريخ التعيين</label><input type="date" name="assignDate" value="${esc(v.assignDate || '')}"></div>
+          <div class="field"><label>اسم السائق</label><select name="driverId"><option value="">— بدون —</option>${opts(DEFS.drivers, v.driverId, d => d.name)}</select></div>
+          <div class="field"><label>اسم الموزع</label><input name="distributorName" value="${esc(v.distributorName || '')}"></div>
+          <div class="field"><label>صورة السيارة</label><input type="file" name="photo" accept="image/*"><div class="file-note">${ev && safePhoto(v.photo) ? 'فيه صورة حالية — اختاري صورة جديدة لو عايزة تغيّريها' : 'اختياري — بتتصغّر تلقائياً'}</div></div>
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">حفظ السيارة</button>
+          <button type="submit" class="btn btn-primary">${ev ? 'حفظ التعديل' : 'حفظ السيارة'}</button>
+          ${ev ? '<button type="button" class="btn btn-outline" id="cancelEdit">إلغاء</button>' : ''}
         </div>
       </form>
     </div>
     <div class="panel">
       <div class="panel-title">قائمة السيارات <span class="badge-count">${DEFS.vehicles.length}</span></div>
       <div class="table-wrap"><table>
-        <thead><tr><th></th><th>الكود</th><th>الاسم</th><th>رقم السيارة</th><th>النوع</th><th>الموديل</th><th>خط التوزيع</th><th>السائق</th><th>تاريخ الترخيص</th><th></th></tr></thead>
-        <tbody>
-          ${DEFS.vehicles.length===0?`<tr class="empty-row"><td colspan="9">لا توجد سيارات مسجلة بعد</td></tr>`:
-          DEFS.vehicles.map(v=>`
-            <tr>
-              <td>${v.photo?`<img class="thumb" src="${v.photo}">`:'🚚'}</td>
-              <td>${esc(v.code)}</td>
-              <td>${esc(v.name)}</td>
-              <td>${esc(v.plateNumber)}</td>
-              <td>${esc(v.vType||'-')}</td>
-              <td>${esc(v.model||'-')}</td>
-              <td>${esc(lineById(v.lineId)?.name||'-')}</td>
-              <td>${esc(driverById(v.driverId)?.name||'-')}</td>
-              <td>${v.licenseDate?esc(v.licenseDate):'-'}</td>
-              <td><button class="icon-btn" data-del="${v.id}" title="حذف">🗑️</button></td>
-            </tr>
-          `).join('')}
-        </tbody>
+        <thead><tr><th></th><th>الكود</th><th>الاسم</th><th>رقم السيارة</th><th>النوع</th><th>الموديل</th><th>خط التوزيع</th><th>السائق</th><th>انتهاء الترخيص</th><th></th></tr></thead>
+        <tbody>${DEFS.vehicles.length === 0 ? '<tr class="empty-row"><td colspan="10">لا توجد سيارات مسجلة بعد</td></tr>' :
+          DEFS.vehicles.map(x => `<tr style="${x.archived ? 'opacity:.55' : ''}">
+            <td>${safePhoto(x.photo) ? `<img class="thumb" src="${safePhoto(x.photo)}">` : '🚚'}</td>
+            <td>${esc(x.code)}</td><td>${esc(x.name)}${x.archived ? ' <span class="pill pill-warn">مؤرشفة</span>' : ''}</td><td>${esc(x.plateNumber)}</td>
+            <td>${esc(x.vType || '-')}</td><td>${esc(x.model || '-')}</td>
+            <td>${esc((lineById(x.lineId) || {}).name || '-')}</td><td>${esc((driverById(x.driverId) || {}).name || '-')}</td>
+            <td>${esc(x.licenseDate || '-')}</td>
+            <td style="white-space:nowrap">
+              <button class="icon-btn" data-edit="${x.id}" title="تعديل">✏️</button>
+              <button class="icon-btn" data-arch="${x.id}" title="${x.archived ? 'إلغاء الأرشفة' : 'أرشفة (إخفاء من القوائم والتنبيهات)'}">📦</button>
+              <button class="icon-btn" data-del="${x.id}" title="حذف">🗑️</button>
+            </td></tr>`).join('')}</tbody>
       </table></div>
-    </div>
-  `;
-  document.getElementById('vehicleForm').addEventListener('submit', async e=>{
+    </div>`;
+  document.getElementById('cancelEdit')?.addEventListener('click', () => { editing.vehicle = null; renderView(); });
+  document.getElementById('vehicleForm').addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const code = (fd.get('code') || '').trim(), name = (fd.get('name') || '').trim(), plate = (fd.get('plateNumber') || '').trim();
+    const others = DEFS.vehicles.filter(x => x.id !== editing.vehicle);
+    if (others.some(x => String(x.code || '').toLowerCase() === code.toLowerCase())) { toast('الكود مستخدم لسيارة تانية'); return; }
+    if (others.some(x => normPlate(x.plateNumber) === normPlate(plate))) { toast('رقم السيارة مسجل لسيارة تانية'); return; }
+    let photo = ev ? (ev.photo || null) : null;
     const file = fd.get('photo');
-    let photo = null;
-    if(file && file.size>0) photo = await fileToThumb(file);
-    const v = {
-      id: uid(), code: fd.get('code'), name: fd.get('name'), plateNumber: fd.get('plateNumber'),
-      vType: fd.get('vType'), color: fd.get('color'), model: fd.get('model'),
-      licenseDate: fd.get('licenseDate'), lineId: fd.get('lineId')||null,
-      assignDate: fd.get('assignDate'), driverId: fd.get('driverId')||null,
-      distributorName: fd.get('distributorName'), photo
-    };
-    DEFS.vehicles.push(v);
-    await saveDefs();
-    toast('تم حفظ السيارة بنجاح');
+    if (file && file.size > 0) {
+      if (!file.type.startsWith('image/')) { toast('الملف لازم يكون صورة'); return; }
+      try { photo = await fileToThumb(file); } catch (_) { toast('تعذر قراءة الصورة'); return; }
+    }
+    const data = { code, name, plateNumber: plate, vType: fd.get('vType') || '', color: fd.get('color') || '', model: fd.get('model') || '',
+      licenseDate: fd.get('licenseDate') || '', lineId: fd.get('lineId') || null, assignDate: fd.get('assignDate') || '',
+      driverId: fd.get('driverId') || null, distributorName: fd.get('distributorName') || '', photo };
+    if (ev) {
+      const before = { ...ev, photo: null };
+      Object.assign(ev, data); stamp(ev, false);
+      editing.vehicle = null; await saveDefs(); await logAudit('update', 'vehicles', name, before); toast('تم حفظ التعديل');
+    } else {
+      DEFS.vehicles.push(stamp({ id: uid(), ...data }, true));
+      await saveDefs(); await logAudit('create', 'vehicles', name); toast('تم حفظ السيارة');
+    }
     renderView();
   });
-  main.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('هل تريد حذف هذه السيارة؟')) return;
-    DEFS.vehicles = DEFS.vehicles.filter(v=>v.id!==b.dataset.del);
-    await saveDefs(); toast('تم الحذف'); renderView();
+  main.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => { editing.vehicle = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+  main.querySelectorAll('[data-arch]').forEach(b => b.addEventListener('click', async () => {
+    const t = vehicleById(b.dataset.arch); if (!t) return;
+    t.archived = !t.archived; stamp(t, false); await saveDefs(); await logAudit('update', 'vehicles', (t.archived ? 'أرشفة ' : 'إلغاء أرشفة ') + t.name); renderView();
+  }));
+  main.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
+    const t = vehicleById(b.dataset.del); if (!t) return;
+    const nl = MOV.dailyLogs.filter(l => l.vehicleId === t.id).length, ne = MOV.expenses.filter(x => x.vehicleId === t.id).length;
+    if (nl || ne) { toast(`لا يمكن حذف السيارة: عليها ${nl} قراءة و${ne} مصروف. استخدمي الأرشفة 📦 بدل الحذف.`); return; }
+    if (!confirm('حذف السيارة ' + t.name + '؟')) return;
+    DEFS.vehicles = DEFS.vehicles.filter(x => x.id !== t.id);
+    await saveDefs(); await logAudit('delete', 'vehicles', t.name, t); toast('تم الحذف'); renderView();
   }));
 }
-function nextCode(kind){
-  const arr = DEFS[kind]||[];
-  return String(arr.length+1);
-}
-function fileToThumb(file){
-  return new Promise((resolve,reject)=>{
-    const reader = new FileReader();
-    reader.onload = ()=>{
-      const img = new Image();
-      img.onload = ()=>{
-        const size=120;
-        const canvas=document.createElement('canvas');
-        canvas.width=size; canvas.height=size;
-        const ctx=canvas.getContext('2d');
-        const scale = Math.max(size/img.width, size/img.height);
-        const w=img.width*scale, h=img.height*scale;
-        ctx.drawImage(img,(size-w)/2,(size-h)/2,w,h);
-        resolve(canvas.toDataURL('image/jpeg',0.8));
-      };
-      img.onerror = reject;
-      img.src = reader.result;
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
 
-/* ---------------- Drivers & Lines ---------------- */
-function renderDriversLines(main){
+/* ================= DRIVERS / LINES / EXPENSE TYPES ================= */
+function simpleList(title, arr, key, usedBy) {
+  return `<div class="panel">
+    <div class="panel-title">${title} <span class="badge-count">${arr.length}</span></div>
+    <form id="${key}Form" class="form-grid" style="margin-bottom:14px">
+      <div class="field"><label>الاسم</label><input name="name" required></div>
+      <div class="field" style="align-self:end"><button class="btn btn-primary" type="submit">إضافة</button></div>
+    </form>
+    <div class="mini-list">${arr.length === 0 ? '<div class="section-desc">لا يوجد</div>' : arr.map(d => `
+      <div class="mini-row"><span>${esc(d.name)}</span>
+        <span><button class="icon-btn" data-ren-${key}="${d.id}" title="تعديل الاسم">✏️</button><button class="icon-btn" data-del-${key}="${d.id}" title="حذف">🗑️</button></span></div>`).join('')}</div>
+  </div>`;
+}
+function wireSimpleList(main, key, arrName, entity, usedCheck) {
+  document.getElementById(key + 'Form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const name = (new FormData(e.target).get('name') || '').trim();
+    if (DEFS[arrName].some(x => x.name.toLowerCase() === name.toLowerCase())) { toast('الاسم موجود بالفعل'); return; }
+    DEFS[arrName].push(stamp({ id: uid(), name }, true));
+    await saveDefs(); await logAudit('create', entity, name); toast('تمت الإضافة'); renderView();
+  });
+  main.querySelectorAll(`[data-ren-${key}]`).forEach(b => b.addEventListener('click', async () => {
+    const t = DEFS[arrName].find(x => x.id === b.dataset['ren' + key.charAt(0).toUpperCase() + key.slice(1)]);
+    const nn = prompt('الاسم الجديد:', t.name); if (!nn || !nn.trim() || nn.trim() === t.name) return;
+    if (DEFS[arrName].some(x => x.id !== t.id && x.name.toLowerCase() === nn.trim().toLowerCase())) { toast('الاسم موجود بالفعل'); return; }
+    const old = t.name; t.name = nn.trim(); stamp(t, false); await saveDefs(); await logAudit('update', entity, old + ' ← ' + t.name); renderView();
+  }));
+  main.querySelectorAll(`[data-del-${key}]`).forEach(b => b.addEventListener('click', async () => {
+    const t = DEFS[arrName].find(x => x.id === b.dataset['del' + key.charAt(0).toUpperCase() + key.slice(1)]);
+    const n = usedCheck(t.id); if (n) { toast('لا يمكن الحذف: مستخدم في ' + n); return; }
+    if (!confirm('حذف ' + t.name + '؟')) return;
+    DEFS[arrName] = DEFS[arrName].filter(x => x.id !== t.id);
+    await saveDefs(); await logAudit('delete', entity, t.name, t); renderView();
+  }));
+}
+function renderDriversLines(main) {
   main.innerHTML = `
     <div class="topbar"><div class="welcome"><h1>🧭 السائقين وخطوط التوزيع</h1><p>القوائم المستخدمة عند تسجيل بيانات السيارات</p></div></div>
-    <div class="two-col">
-      <div class="panel">
-        <div class="panel-title">السائقين <span class="badge-count">${DEFS.drivers.length}</span></div>
-        <form id="driverForm" class="form-grid" style="margin-bottom:14px">
-          <div class="field"><label>اسم السائق</label><input name="name" required></div>
-          <div class="field" style="align-self:end"><button class="btn btn-primary" type="submit">إضافة</button></div>
-        </form>
-        <div class="mini-list">
-          ${DEFS.drivers.length===0?`<div class="section-desc">لا يوجد سائقين مسجلين</div>`:DEFS.drivers.map(d=>`
-            <div class="mini-row"><span>${esc(d.name)}</span><button class="icon-btn" data-deldriver="${d.id}">🗑️</button></div>
-          `).join('')}
-        </div>
-      </div>
-      <div class="panel">
-        <div class="panel-title">خطوط التوزيع <span class="badge-count">${DEFS.lines.length}</span></div>
-        <form id="lineForm" class="form-grid" style="margin-bottom:14px">
-          <div class="field"><label>اسم خط التوزيع</label><input name="name" required></div>
-          <div class="field" style="align-self:end"><button class="btn btn-primary" type="submit">إضافة</button></div>
-        </form>
-        <div class="mini-list">
-          ${DEFS.lines.length===0?`<div class="section-desc">لا توجد خطوط توزيع مسجلة</div>`:DEFS.lines.map(l=>`
-            <div class="mini-row"><span>${esc(l.name)}</span><button class="icon-btn" data-delline="${l.id}">🗑️</button></div>
-          `).join('')}
-        </div>
-      </div>
-    </div>
-  `;
-  document.getElementById('driverForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const name = new FormData(e.target).get('name');
-    DEFS.drivers.push({id:uid(), name});
-    await saveDefs(); toast('تمت الإضافة'); renderView();
-  });
-  document.getElementById('lineForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const name = new FormData(e.target).get('name');
-    DEFS.lines.push({id:uid(), name});
-    await saveDefs(); toast('تمت الإضافة'); renderView();
-  });
-  main.querySelectorAll('[data-deldriver]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('حذف هذا السائق؟')) return;
-    DEFS.drivers = DEFS.drivers.filter(d=>d.id!==b.dataset.deldriver);
-    await saveDefs(); renderView();
-  }));
-  main.querySelectorAll('[data-delline]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('حذف خط التوزيع هذا؟')) return;
-    DEFS.lines = DEFS.lines.filter(l=>l.id!==b.dataset.delline);
-    await saveDefs(); renderView();
-  }));
+    <div class="two-col">${simpleList('السائقين', DEFS.drivers, 'driver')}${simpleList('خطوط التوزيع', DEFS.lines, 'line')}</div>`;
+  wireSimpleList(main, 'driver', 'drivers', 'drivers', id => { const n = DEFS.vehicles.filter(v => v.driverId === id).length; return n ? n + ' سيارة' : ''; });
+  wireSimpleList(main, 'line', 'lines', 'lines', id => { const n = DEFS.vehicles.filter(v => v.lineId === id).length; return n ? n + ' سيارة' : ''; });
 }
-
-/* ---------------- Expense types ---------------- */
-function renderExpenseTypes(main){
+function renderExpenseTypes(main) {
   main.innerHTML = `
     <div class="topbar"><div class="welcome"><h1>🏷️ أنواع المصروفات</h1><p>القوائم المستخدمة عند تسجيل مصروفات السيارات</p></div></div>
     <div class="panel">
       <div class="panel-title">إضافة نوع مصروف</div>
       <form id="expTypeForm" class="form-grid">
-        <div class="field"><label>الكود</label><input name="code" required value="${nextCode('expenseTypes')}"></div>
+        <div class="field"><label>الكود</label><input name="code" required value="${esc(nextCode('expenseTypes'))}"></div>
         <div class="field"><label>اسم المصروف</label><input name="name" required placeholder="مثال: بنزين، صيانة، رسوم"></div>
         <div class="field" style="align-self:end"><button class="btn btn-primary" type="submit">حفظ</button></div>
       </form>
@@ -913,406 +1406,497 @@ function renderExpenseTypes(main){
       <div class="panel-title">القائمة <span class="badge-count">${DEFS.expenseTypes.length}</span></div>
       <div class="table-wrap"><table>
         <thead><tr><th>الكود</th><th>اسم المصروف</th><th></th></tr></thead>
-        <tbody>
-          ${DEFS.expenseTypes.length===0?`<tr class="empty-row"><td colspan="3">لا توجد أنواع مصروفات مسجلة</td></tr>`:
-          DEFS.expenseTypes.map(t=>`<tr><td>${esc(t.code)}</td><td>${esc(t.name)}</td><td><button class="icon-btn" data-del="${t.id}">🗑️</button></td></tr>`).join('')}
-        </tbody>
+        <tbody>${DEFS.expenseTypes.length === 0 ? '<tr class="empty-row"><td colspan="3">لا توجد أنواع مصروفات</td></tr>' :
+          DEFS.expenseTypes.map(t => `<tr><td>${esc(t.code)}</td><td>${esc(t.name)}</td><td><button class="icon-btn" data-ren="${t.id}">✏️</button><button class="icon-btn" data-del="${t.id}">🗑️</button></td></tr>`).join('')}</tbody>
       </table></div>
-    </div>
-  `;
-  document.getElementById('expTypeForm').addEventListener('submit', async e=>{
+    </div>`;
+  document.getElementById('expTypeForm').addEventListener('submit', async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    DEFS.expenseTypes.push({id:uid(), code:fd.get('code'), name:fd.get('name')});
-    await saveDefs(); toast('تم الحفظ'); renderView();
+    const fd = new FormData(e.target), code = (fd.get('code') || '').trim(), name = (fd.get('name') || '').trim();
+    if (DEFS.expenseTypes.some(t => String(t.code).toLowerCase() === code.toLowerCase())) { toast('الكود مستخدم'); return; }
+    if (DEFS.expenseTypes.some(t => t.name.toLowerCase() === name.toLowerCase())) { toast('الاسم موجود بالفعل'); return; }
+    DEFS.expenseTypes.push(stamp({ id: uid(), code, name }, true));
+    await saveDefs(); await logAudit('create', 'expenseTypes', name); toast('تم الحفظ'); renderView();
   });
-  main.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('حذف نوع المصروف؟')) return;
-    DEFS.expenseTypes = DEFS.expenseTypes.filter(t=>t.id!==b.dataset.del);
-    await saveDefs(); renderView();
+  main.querySelectorAll('[data-ren]').forEach(b => b.addEventListener('click', async () => {
+    const t = expTypeById(b.dataset.ren), nn = prompt('الاسم الجديد:', t.name);
+    if (!nn || !nn.trim() || nn.trim() === t.name) return;
+    const old = t.name; t.name = nn.trim(); stamp(t, false); await saveDefs(); await logAudit('update', 'expenseTypes', old + ' ← ' + t.name); renderView();
+  }));
+  main.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
+    const t = expTypeById(b.dataset.del), n = MOV.expenses.filter(x => x.expenseTypeId === t.id).length;
+    if (n) { toast('لا يمكن الحذف: مستخدم في ' + n + ' مصروف'); return; }
+    if (!confirm('حذف نوع المصروف؟')) return;
+    DEFS.expenseTypes = DEFS.expenseTypes.filter(x => x.id !== t.id);
+    await saveDefs(); await logAudit('delete', 'expenseTypes', t.name, t); renderView();
   }));
 }
 
-/* ---------------- Daily log (حركة) ---------------- */
-function renderDailyLog(main){
-  const rows = [...MOV.dailyLogs].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,200);
+/* ================= FILTERED TABLE HELPERS ================= */
+function filterBar(prefix, f) {
+  return `<div class="toolbar">
+    <select id="${prefix}Veh"><option value="">كل السيارات</option>${opts(DEFS.vehicles, f.vehicleId, v => v.name || v.plateNumber)}</select>
+    <input type="date" id="${prefix}From" value="${esc(f.from)}" title="من">
+    <input type="date" id="${prefix}To" value="${esc(f.to)}" title="إلى">
+    <button class="btn btn-outline btn-sm" id="${prefix}Export">تصدير المعروض CSV</button>
+  </div>`;
+}
+function wireFilter(prefix, f, redraw) {
+  const get = id => document.getElementById(prefix + id);
+  const sync = () => { f.vehicleId = get('Veh').value; f.from = get('From').value; f.to = get('To').value; f.limit = 100; redraw(); };
+  ['Veh', 'From', 'To'].forEach(id => get(id).addEventListener('change', sync));
+}
+const inRange = (r, f) => (!f.vehicleId || r.vehicleId === f.vehicleId) && (!f.from || r.date >= f.from) && (!f.to || r.date <= f.to);
+const dateDesc = (a, b) => b.date.localeCompare(a.date) || (b.createdAt || '').localeCompare(a.createdAt || '');
+
+/* ================= DAILY LOG ================= */
+function renderDailyLog(main) {
+  const el = editing.log ? MOV.dailyLogs.find(l => l.id === editing.log) : null;
+  const f = viewFilter.log, l0 = el || {};
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>📋 القراءات اليومية للعدادات</h1><p>تسجيل قراءة العداد اليومية لكل سيارة وحساب المسافة المقطوعة</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>📋 القراءات اليومية للعدادات</h1><p>قراءة العداد لكل سيارة — المسافة بتتحسب تلقائياً من القراءة اللي قبلها</p></div></div>
     <div class="panel">
-      <div class="panel-title">تسجيل قراءة جديدة</div>
+      <div class="panel-title">${el ? 'تعديل قراءة' : 'تسجيل قراءة جديدة'}</div>
       <form id="logForm">
         <div class="form-grid">
-          <div class="field"><label>التاريخ</label><input type="date" name="date" id="logDateInput" required value="${todayStr()}"></div>
-          <div class="field"><label>السيارة</label>
-            <select name="vehicleId" id="logVehicleSelect" required><option value="">اختر السيارة</option>${DEFS.vehicles.map(v=>`<option value="${v.id}">${esc(v.name)} - ${esc(v.plateNumber)}</option>`).join('')}</select>
-          </div>
-          <div class="field"><label>قراءة أمس (تُحسب تلقائياً)</label><input type="number" step="0.1" name="odometerYesterday" id="odoYesterday" readonly></div>
-          <div class="field"><label>قراءة العداد اليوم</label><input type="number" step="0.1" name="odometerToday" required></div>
-          <div class="field"><label>عدد عوادم</label><input type="number" name="exhaustCount" value="0"></div>
-          <div class="field chk" style="align-self:end"><label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" name="oilChanged" style="width:auto"> تم تغيير الزيت اليوم</label></div>
-          <div class="field" style="grid-column:1/-1"><label>ملاحظات</label><input name="notes"></div>
+          <div class="field"><label>التاريخ</label><input type="date" name="date" id="logDateInput" required value="${esc(l0.date || todayStr())}" max="${todayStr()}"></div>
+          <div class="field"><label>السيارة</label><select name="vehicleId" id="logVehicleSelect" required><option value="">اختر السيارة</option>${opts(el ? DEFS.vehicles : activeVehicles(), l0.vehicleId, v => (v.name || '') + ' - ' + (v.plateNumber || ''))}</select></div>
+          <div class="field"><label>قراءة أمس (تلقائية)</label><input type="number" name="odometerYesterday" id="odoYesterday" readonly><div class="file-note" id="odoHint"></div></div>
+          <div class="field"><label>قراءة العداد اليوم</label><input type="number" step="0.1" min="0" name="odometerToday" required value="${esc(l0.odometerToday ?? '')}"></div>
+          <div class="field"><label>عدد عوادم</label><input type="number" min="0" name="exhaustCount" value="${esc(l0.exhaustCount ?? 0)}"></div>
+          <div class="field chk" style="align-self:end"><label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" name="oilChanged" style="width:auto" ${l0.oilChanged ? 'checked' : ''}> تم تغيير الزيت في هذا اليوم</label></div>
+          <div class="field" style="grid-column:1/-1"><label>ملاحظات</label><input name="notes" value="${esc(l0.notes || '')}"></div>
         </div>
-        <div class="form-actions"><button class="btn btn-primary" type="submit">حفظ القراءة</button></div>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">${el ? 'حفظ التعديل' : 'حفظ القراءة'}</button>${el ? '<button type="button" class="btn btn-outline" id="cancelEdit">إلغاء</button>' : ''}</div>
       </form>
     </div>
-    <div class="panel">
-      <div class="panel-title">سجل القراءات <span class="badge-count">${MOV.dailyLogs.length}</span></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>التاريخ</th><th>السيارة</th><th>خط التوزيع</th><th>قراءة أمس</th><th>قراءة اليوم</th><th>الكيلومتر المقطوع</th><th>عوادم</th><th>تراكمي منذ آخر تغيير زيت</th><th>تغيير الزيت</th><th>ملاحظات</th><th></th></tr></thead>
-        <tbody>
-        ${rows.length===0?`<tr class="empty-row"><td colspan="11">لا توجد قراءات مسجلة بعد</td></tr>`:
-        rows.map(l=>{
-          const v = vehicleById(l.vehicleId);
-          const cum = computeCumulativeKm(l.vehicleId, l.id);
-          return `<tr>
-            <td>${l.date}</td>
-            <td>${esc(v?.name||'-')}</td>
-            <td>${esc(lineById(v?.lineId)?.name||'-')}</td>
-            <td>${fmtNum(l.odometerYesterday)}</td>
-            <td>${fmtNum(l.odometerToday)}</td>
-            <td>${fmtNum(l.distance)}</td>
-            <td>${fmtNum(l.exhaustCount)}</td>
-            <td>${fmtNum(cum)}</td>
-            <td>${l.oilChanged?`<span class="pill pill-ok">تم</span>`:'-'}</td>
-            <td>${esc(l.notes||'-')}</td>
-            <td><button class="icon-btn" data-del="${l.id}">🗑️</button></td>
-          </tr>`;
-        }).join('')}
-        </tbody>
-      </table></div>
-    </div>
-  `;
-  const vehicleSelect = document.getElementById('logVehicleSelect');
-  const dateInput = document.getElementById('logDateInput');
-  const odoYesterdayInput = document.getElementById('odoYesterday');
-  const updateYesterday = ()=>{
-    if(!vehicleSelect.value){ odoYesterdayInput.value=''; return; }
-    // "before" the selected date: look at the last reading strictly before this date
-    const logs = vehicleLogsSorted(vehicleSelect.value).filter(l=>l.date < dateInput.value);
-    const y = logs.length ? Number(logs[logs.length-1].odometerToday)||0 : 0;
-    odoYesterdayInput.value = y || 0;
+    <div class="panel"><div class="panel-title">سجل القراءات <span class="badge-count" id="logCount"></span></div>${filterBar('lg', f)}<div id="logTable"></div></div>`;
+  const vSel = document.getElementById('logVehicleSelect'), dIn = document.getElementById('logDateInput'), yIn = document.getElementById('odoYesterday'), hint = document.getElementById('odoHint');
+  const updY = () => {
+    if (!vSel.value) { yIn.value = ''; hint.textContent = ''; return; }
+    const p = prevReading(vSel.value, dIn.value, editing.log);
+    if (p === null) { yIn.value = ''; hint.textContent = 'أول قراءة للسيارة — هتتسجل كقراءة أساس (المسافة = 0)'; }
+    else { yIn.value = p; hint.textContent = ''; }
   };
-  vehicleSelect.addEventListener('change', updateYesterday);
-  dateInput.addEventListener('change', updateYesterday);
-  document.getElementById('logForm').addEventListener('submit', async e=>{
+  vSel.addEventListener('change', updY); dIn.addEventListener('change', updY); updY();
+  document.getElementById('cancelEdit')?.addEventListener('click', () => { editing.log = null; renderView(); });
+
+  document.getElementById('logForm').addEventListener('submit', async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const today = Number(fd.get('odometerToday'))||0;
-    const yesterday = Number(fd.get('odometerYesterday'))||0;
-    if(today < yesterday){ toast('قراءة اليوم لا يمكن أن تكون أقل من قراءة أمس'); return; }
-    const entry = {
-      id: uid(), _seq: MOV.dailyLogs.length,
-      date: fd.get('date'), vehicleId: fd.get('vehicleId'),
-      odometerYesterday: yesterday, odometerToday: today,
-      distance: today - yesterday,
-      exhaustCount: Number(fd.get('exhaustCount'))||0,
-      oilChanged: fd.get('oilChanged')==='on',
-      notes: fd.get('notes')||''
-    };
-    MOV.dailyLogs.push(entry);
-    await saveMov(); toast('تم حفظ القراءة'); renderView();
+    const fd = new FormData(e.target), vid = fd.get('vehicleId'), date = fd.get('date'), reading = num(fd.get('odometerToday'), NaN);
+    if (!Number.isFinite(reading) || reading < 0) { toast('قراءة العداد غير صحيحة'); return; }
+    if (date > todayStr()) { toast('التاريخ في المستقبل'); return; }
+    const err = validateReading(vid, date, reading, editing.log);
+    if (err) { toast(err); return; }
+    const prev = prevReading(vid, date, editing.log);
+    if (prev !== null && reading - prev > 800 && !confirm(`المسافة ${fmtNum(reading - prev)} كم عن القراءة السابقة — كبيرة. متأكدة إن القراءة صح؟`)) return;
+    const v = vehicleById(vid);
+    const data = { date, vehicleId: vid, vehicleName: v.name || v.plateNumber, lineName: (lineById(v.lineId) || {}).name || '',
+      odometerToday: reading, exhaustCount: Math.max(0, num(fd.get('exhaustCount'), 0)), oilChanged: fd.get('oilChanged') === 'on', notes: fd.get('notes') || '' };
+    if (el) {
+      const oldVid = el.vehicleId, before = { ...el };
+      Object.assign(el, data); stamp(el, false);
+      recalcLogs(vid); if (oldVid !== vid) recalcLogs(oldVid);
+      editing.log = null; await saveMov(); await logAudit('update', 'dailyLogs', `${data.vehicleName} ${date}`, before); toast('تم حفظ التعديل');
+    } else {
+      MOV.dailyLogs.push(stamp({ id: uid(), ...data, odometerYesterday: reading, distance: 0 }, true));
+      recalcLogs(vid);
+      const ok = await saveMov(); await logAudit('create', 'dailyLogs', `${data.vehicleName} ${date} — ${fmtNum(reading)}`);
+      toast(ok ? 'تم حفظ القراءة' : '⚠️ لم يتم الحفظ');
+    }
+    renderView();
   });
-  main.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('حذف هذه القراءة؟')) return;
-    MOV.dailyLogs = MOV.dailyLogs.filter(l=>l.id!==b.dataset.del);
-    await saveMov(); renderView();
-  }));
+
+  const rowsNow = () => MOV.dailyLogs.filter(r => inRange(r, f)).sort(dateDesc);
+  function draw() {
+    const all = rowsNow(), rows = all.slice(0, f.limit);
+    document.getElementById('logCount').textContent = `${rows.length} من ${all.length}`;
+    document.getElementById('logTable').innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>التاريخ</th><th>السيارة</th><th>خط التوزيع</th><th>قراءة أمس</th><th>قراءة اليوم</th><th>المسافة</th><th>عوادم</th><th>تراكمي منذ آخر زيت</th><th>زيت</th><th>ملاحظات</th><th>أدخلها</th><th></th></tr></thead>
+      <tbody>${rows.length === 0 ? '<tr class="empty-row"><td colspan="12">لا توجد قراءات</td></tr>' : rows.map(l => `<tr>
+        <td>${esc(l.date)}</td><td>${esc(vName(l))}</td><td>${esc(lName(l) || '-')}</td>
+        <td>${l.baseline ? '-' : fmtNum(l.odometerYesterday)}</td><td>${fmtNum(l.odometerToday)}</td>
+        <td>${l.baseline ? '<span class="pill pill-warn">أساس</span>' : fmtNum(l.distance)}</td><td>${fmtNum(l.exhaustCount)}</td>
+        <td>${fmtNum(cumulativeAt(l.vehicleId, l.id))}</td><td>${l.oilChanged ? '<span class="pill pill-ok">تم</span>' : '-'}</td>
+        <td>${esc(l.notes || '-')}</td><td>${esc(l.createdBy || '-')}</td>
+        <td style="white-space:nowrap"><button class="icon-btn" data-edit="${l.id}">✏️</button><button class="icon-btn" data-del="${l.id}">🗑️</button></td></tr>`).join('')}</tbody>
+    </table></div>${all.length > rows.length ? `<div style="text-align:center;margin-top:10px"><button class="btn btn-outline btn-sm" id="moreBtn">عرض المزيد (${all.length - rows.length} متبقي)</button></div>` : ''}`;
+    document.getElementById('moreBtn')?.addEventListener('click', () => { f.limit += 100; draw(); });
+    document.querySelectorAll('#logTable [data-edit]').forEach(b => b.addEventListener('click', () => { editing.log = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+    document.querySelectorAll('#logTable [data-del]').forEach(b => b.addEventListener('click', async () => {
+      const t = MOV.dailyLogs.find(x => x.id === b.dataset.del); if (!t) return;
+      if (!confirm('حذف قراءة ' + vName(t) + ' بتاريخ ' + t.date + '؟ (هتتسجل في سجل العمليات)')) return;
+      MOV.dailyLogs = MOV.dailyLogs.filter(x => x.id !== t.id); recalcLogs(t.vehicleId);
+      await saveMov(); await logAudit('delete', 'dailyLogs', `${vName(t)} ${t.date}`, t); toast('تم الحذف'); draw();
+    }));
+  }
+  wireFilter('lg', f, draw);
+  document.getElementById('lgExport').addEventListener('click', () => {
+    const rows = rowsNow(); if (!rows.length) { toast('لا توجد بيانات'); return; }
+    downloadFile('القراءات.csv', toCSV(rows.map(l => ({ التاريخ: l.date, السيارة: vName(l), الخط: lName(l), قراءة_أمس: l.odometerYesterday, قراءة_اليوم: l.odometerToday, المسافة: l.distance, عوادم: l.exhaustCount, تغيير_زيت: l.oilChanged ? 'نعم' : 'لا', ملاحظات: l.notes || '', أدخلها: l.createdBy || '' }))));
+  });
+  draw();
 }
 
-/* ---------------- Expenses (حركة) ---------------- */
-function renderExpenses(main){
-  const rows = [...MOV.expenses].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,200);
+/* ================= EXPENSES ================= */
+function renderExpenses(main) {
+  const ee = editing.expense ? MOV.expenses.find(x => x.id === editing.expense) : null;
+  const f = viewFilter.exp, x0 = ee || {};
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>💰 مصروفات السيارات</h1><p>تسجيل المصروفات اليومية لكل سيارة</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>💰 مصروفات السيارات</h1><p>تسجيل المصروفات لكل سيارة</p></div></div>
     <div class="panel">
-      <div class="panel-title">تسجيل مصروف جديد</div>
+      <div class="panel-title">${ee ? 'تعديل مصروف' : 'تسجيل مصروف جديد'}</div>
       <form id="expForm">
         <div class="form-grid">
-          <div class="field"><label>التاريخ</label><input type="date" name="date" required value="${todayStr()}"></div>
-          <div class="field"><label>السيارة</label>
-            <select name="vehicleId" required><option value="">اختر السيارة</option>${DEFS.vehicles.map(v=>`<option value="${v.id}">${esc(v.name)} - ${esc(v.plateNumber)}</option>`).join('')}</select>
-          </div>
-          <div class="field"><label>نوع المصروف</label>
-            <select name="expenseTypeId" required><option value="">اختر النوع</option>${DEFS.expenseTypes.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
-          </div>
-          <div class="field"><label>المبلغ</label><input type="number" step="0.01" name="amount" required></div>
-          <div class="field" style="grid-column:1/-1"><label>ملاحظات</label><input name="notes"></div>
+          <div class="field"><label>التاريخ</label><input type="date" name="date" required value="${esc(x0.date || todayStr())}" max="${todayStr()}"></div>
+          <div class="field"><label>السيارة</label><select name="vehicleId" required><option value="">اختر السيارة</option>${opts(ee ? DEFS.vehicles : activeVehicles(), x0.vehicleId, v => (v.name || '') + ' - ' + (v.plateNumber || ''))}</select></div>
+          <div class="field"><label>نوع المصروف</label><select name="expenseTypeId" required><option value="">اختر النوع</option>${opts(DEFS.expenseTypes, x0.expenseTypeId, t => t.name)}</select></div>
+          <div class="field"><label>المبلغ (ج.م)</label><input type="number" step="0.01" min="0.01" name="amount" required value="${esc(x0.amount ?? '')}"></div>
+          <div class="field"><label>رقم الإيصال</label><input name="receiptNo" value="${esc(x0.receiptNo || '')}"></div>
+          <div class="field"><label>ملاحظات</label><input name="notes" value="${esc(x0.notes || '')}"></div>
         </div>
-        <div class="form-actions"><button class="btn btn-primary" type="submit">حفظ المصروف</button></div>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">${ee ? 'حفظ التعديل' : 'حفظ المصروف'}</button>${ee ? '<button type="button" class="btn btn-outline" id="cancelEdit">إلغاء</button>' : ''}</div>
       </form>
     </div>
-    <div class="panel">
-      <div class="panel-title">سجل المصروفات <span class="badge-count">${MOV.expenses.length}</span></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>التاريخ</th><th>السيارة</th><th>خط التوزيع</th><th>كود المصروف</th><th>اسم المصروف</th><th>المبلغ</th><th>ملاحظات</th><th></th></tr></thead>
-        <tbody>
-        ${rows.length===0?`<tr class="empty-row"><td colspan="8">لا توجد مصروفات مسجلة بعد</td></tr>`:
-        rows.map(x=>{
-          const v = vehicleById(x.vehicleId); const t = expTypeById(x.expenseTypeId);
-          return `<tr>
-            <td>${x.date}</td><td>${esc(v?.name||'-')}</td><td>${esc(lineById(v?.lineId)?.name||'-')}</td>
-            <td>${esc(t?.code||'-')}</td><td>${esc(t?.name||'-')}</td><td>${fmtMoney(x.amount)} ج.م</td>
-            <td>${esc(x.notes||'-')}</td><td><button class="icon-btn" data-del="${x.id}">🗑️</button></td>
-          </tr>`;
-        }).join('')}
-        </tbody>
-      </table></div>
-    </div>
-  `;
-  document.getElementById('expForm').addEventListener('submit', async e=>{
+    <div class="panel"><div class="panel-title">سجل المصروفات <span class="badge-count" id="expCount"></span></div>${filterBar('ex', f)}<div id="expTable"></div></div>`;
+  document.getElementById('cancelEdit')?.addEventListener('click', () => { editing.expense = null; renderView(); });
+  document.getElementById('expForm').addEventListener('submit', async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    MOV.expenses.push({id:uid(), date:fd.get('date'), vehicleId:fd.get('vehicleId'), expenseTypeId:fd.get('expenseTypeId'), amount:Number(fd.get('amount'))||0, notes:fd.get('notes')||''});
-    await saveMov(); toast('تم حفظ المصروف'); renderView();
+    const fd = new FormData(e.target), amount = num(fd.get('amount'), NaN);
+    if (!Number.isFinite(amount) || amount <= 0) { toast('المبلغ لازم يكون أكبر من صفر'); return; }
+    if (fd.get('date') > todayStr()) { toast('التاريخ في المستقبل'); return; }
+    const v = vehicleById(fd.get('vehicleId')), t = expTypeById(fd.get('expenseTypeId'));
+    const data = { date: fd.get('date'), vehicleId: v.id, vehicleName: v.name || v.plateNumber, lineName: (lineById(v.lineId) || {}).name || '',
+      expenseTypeId: t.id, typeName: t.name, amount, receiptNo: (fd.get('receiptNo') || '').trim(), notes: fd.get('notes') || '' };
+    if (ee) {
+      const before = { ...ee }; Object.assign(ee, data); stamp(ee, false); editing.expense = null;
+      await saveMov(); await logAudit('update', 'expenses', `${data.vehicleName} ${data.typeName} ${fmtMoney(amount)}`, before); toast('تم حفظ التعديل');
+    } else {
+      MOV.expenses.push(stamp({ id: uid(), ...data }, true));
+      const ok = await saveMov(); await logAudit('create', 'expenses', `${data.vehicleName} ${data.typeName} ${fmtMoney(amount)}`);
+      toast(ok ? 'تم حفظ المصروف' : '⚠️ لم يتم الحفظ');
+    }
+    renderView();
   });
-  main.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click', async ()=>{
-    if(!confirm('حذف هذا المصروف؟')) return;
-    MOV.expenses = MOV.expenses.filter(x=>x.id!==b.dataset.del);
-    await saveMov(); renderView();
-  }));
+  const rowsNow = () => MOV.expenses.filter(r => inRange(r, f)).sort(dateDesc);
+  function draw() {
+    const all = rowsNow(), rows = all.slice(0, f.limit), total = all.reduce((s, r) => s + num(r.amount), 0);
+    document.getElementById('expCount').textContent = `${rows.length} من ${all.length} — الإجمالي ${fmtMoney(total)} ج.م`;
+    document.getElementById('expTable').innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>التاريخ</th><th>السيارة</th><th>خط التوزيع</th><th>نوع المصروف</th><th>المبلغ</th><th>الإيصال</th><th>ملاحظات</th><th>أدخله</th><th></th></tr></thead>
+      <tbody>${rows.length === 0 ? '<tr class="empty-row"><td colspan="9">لا توجد مصروفات</td></tr>' : rows.map(r => `<tr>
+        <td>${esc(r.date)}</td><td>${esc(vName(r))}</td><td>${esc(lName(r) || '-')}</td><td>${esc(tName(r))}</td><td>${fmtMoney(r.amount)} ج.م</td>
+        <td>${esc(r.receiptNo || '-')}</td><td>${esc(r.notes || '-')}</td><td>${esc(r.createdBy || '-')}</td>
+        <td style="white-space:nowrap"><button class="icon-btn" data-edit="${r.id}">✏️</button><button class="icon-btn" data-del="${r.id}">🗑️</button></td></tr>`).join('')}</tbody>
+    </table></div>${all.length > rows.length ? `<div style="text-align:center;margin-top:10px"><button class="btn btn-outline btn-sm" id="moreBtn">عرض المزيد (${all.length - rows.length} متبقي)</button></div>` : ''}`;
+    document.getElementById('moreBtn')?.addEventListener('click', () => { f.limit += 100; draw(); });
+    document.querySelectorAll('#expTable [data-edit]').forEach(b => b.addEventListener('click', () => { editing.expense = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+    document.querySelectorAll('#expTable [data-del]').forEach(b => b.addEventListener('click', async () => {
+      const t = MOV.expenses.find(x => x.id === b.dataset.del); if (!t) return;
+      if (!confirm('حذف مصروف ' + fmtMoney(t.amount) + ' ج.م؟ (هيتسجل في سجل العمليات)')) return;
+      MOV.expenses = MOV.expenses.filter(x => x.id !== t.id);
+      await saveMov(); await logAudit('delete', 'expenses', `${vName(t)} ${tName(t)} ${fmtMoney(t.amount)}`, t); toast('تم الحذف'); draw();
+    }));
+  }
+  wireFilter('ex', f, draw);
+  document.getElementById('exExport').addEventListener('click', () => {
+    const rows = rowsNow(); if (!rows.length) { toast('لا توجد بيانات'); return; }
+    downloadFile('المصروفات.csv', toCSV(rows.map(r => ({ التاريخ: r.date, السيارة: vName(r), الخط: lName(r), النوع: tName(r), المبلغ: r.amount, الإيصال: r.receiptNo || '', ملاحظات: r.notes || '', أدخله: r.createdBy || '' }))));
+  });
+  draw();
 }
 
-/* ---------------- Reports ---------------- */
-function renderReports(main){
+/* ================= REPORTS ================= */
+function renderReports(main) {
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>📊 التقارير</h1><p>تقرير مسافات ومصروفات السيارات خلال فترة محددة</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>📊 التقارير</h1><p>مسافات ومصروفات السيارات خلال فترة محددة</p></div></div>
     <div class="panel">
       <div class="toolbar">
-        <select id="repVehicle"><option value="">كل السيارات</option>${DEFS.vehicles.map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select>
-        <input type="date" id="repFrom">
-        <input type="date" id="repTo">
+        <select id="repVehicle"><option value="">كل السيارات</option>${opts(DEFS.vehicles, '', v => v.name || v.plateNumber)}</select>
+        <input type="date" id="repFrom" value="${todayStr().slice(0, 8)}01"><input type="date" id="repTo" value="${todayStr()}">
         <button class="btn btn-outline btn-sm" id="repRun">تطبيق</button>
         <button class="btn btn-primary btn-sm" id="repExport">تصدير CSV</button>
       </div>
       <div id="repResult"></div>
-    </div>
-  `;
-  const run = ()=>{
-    const vid = document.getElementById('repVehicle').value;
-    const from = document.getElementById('repFrom').value;
-    const to = document.getElementById('repTo').value;
-    const logs = MOV.dailyLogs.filter(l=> (!vid||l.vehicleId===vid) && (!from||l.date>=from) && (!to||l.date<=to));
-    const exps = MOV.expenses.filter(x=> (!vid||x.vehicleId===vid) && (!from||x.date>=from) && (!to||x.date<=to));
-    const totalKm = logs.reduce((s,l)=>s+(Number(l.distance)||0),0);
-    const totalExp = exps.reduce((s,x)=>s+(Number(x.amount)||0),0);
-    const oilChanges = logs.filter(l=>l.oilChanged).length;
+    </div>`;
+  let last = { logs: [], exps: [], perVeh: [] };
+  const run = () => {
+    const vid = document.getElementById('repVehicle').value, from = document.getElementById('repFrom').value, to = document.getElementById('repTo').value;
+    const f = { vehicleId: vid, from, to };
+    const logs = MOV.dailyLogs.filter(l => inRange(l, f)).sort((a, b) => a.date.localeCompare(b.date));
+    const exps = MOV.expenses.filter(x => inRange(x, f)).sort((a, b) => a.date.localeCompare(b.date));
+    const totalKm = logs.reduce((s, l) => s + num(l.distance), 0), totalExp = exps.reduce((s, x) => s + num(x.amount), 0);
+    const ids = new Set([...logs.map(l => l.vehicleId), ...exps.map(x => x.vehicleId)]);
+    const perVeh = [...ids].map(id => {
+      const ls = logs.filter(l => l.vehicleId === id), es = exps.filter(x => x.vehicleId === id);
+      const km = ls.reduce((s, l) => s + num(l.distance), 0), amt = es.reduce((s, x) => s + num(x.amount), 0);
+      return { name: vName({ vehicleId: id, vehicleName: (ls[0] || es[0] || {}).vehicleName }), km, amt, perKm: km > 0 ? amt / km : null, oil: ls.filter(l => l.oilChanged).length };
+    }).sort((a, b) => b.amt - a.amt);
+    last = { logs, exps, perVeh };
     document.getElementById('repResult').innerHTML = `
       <div class="cards-grid" style="margin-top:14px">
         <div class="stat-card"><div class="stat-label">إجمالي الكيلومترات</div><div class="stat-value">${fmtNum(totalKm)}</div></div>
         <div class="stat-card"><div class="stat-label">إجمالي المصروفات</div><div class="stat-value">${fmtMoney(totalExp)} ج.م</div></div>
-        <div class="stat-card"><div class="stat-label">عدد مرات تغيير الزيت</div><div class="stat-value">${fmtNum(oilChanges)}</div></div>
+        <div class="stat-card"><div class="stat-label">تكلفة الكيلومتر</div><div class="stat-value">${totalKm > 0 ? fmtMoney(totalExp / totalKm) : '-'}</div></div>
         <div class="stat-card"><div class="stat-label">عدد القراءات</div><div class="stat-value">${fmtNum(logs.length)}</div></div>
       </div>
-      <hr class="sep">
-      <div class="panel-title">تفاصيل القراءات</div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>التاريخ</th><th>السيارة</th><th>الكيلومتر المقطوع</th><th>تغيير زيت</th></tr></thead>
-        <tbody>${logs.length===0?`<tr class="empty-row"><td colspan="4">لا توجد بيانات</td></tr>`:logs.map(l=>`<tr><td>${l.date}</td><td>${esc(vehicleById(l.vehicleId)?.name||'-')}</td><td>${fmtNum(l.distance)}</td><td>${l.oilChanged?'✅':'-'}</td></tr>`).join('')}</tbody>
-      </table></div>
-      <hr class="sep">
-      <div class="panel-title">تفاصيل المصروفات</div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>التاريخ</th><th>السيارة</th><th>النوع</th><th>المبلغ</th></tr></thead>
-        <tbody>${exps.length===0?`<tr class="empty-row"><td colspan="4">لا توجد بيانات</td></tr>`:exps.map(x=>`<tr><td>${x.date}</td><td>${esc(vehicleById(x.vehicleId)?.name||'-')}</td><td>${esc(expTypeById(x.expenseTypeId)?.name||'-')}</td><td>${fmtMoney(x.amount)}</td></tr>`).join('')}</tbody>
-      </table></div>
-    `;
-    return {logs, exps};
+      <hr class="sep"><div class="panel-title">ملخص لكل سيارة</div>
+      <div class="table-wrap"><table><thead><tr><th>السيارة</th><th>الكيلومترات</th><th>المصروفات</th><th>تكلفة/كم</th><th>تغييرات الزيت</th></tr></thead>
+      <tbody>${perVeh.length === 0 ? '<tr class="empty-row"><td colspan="5">لا توجد بيانات</td></tr>' : perVeh.map(p => `<tr><td>${esc(p.name)}</td><td>${fmtNum(p.km)}</td><td>${fmtMoney(p.amt)}</td><td>${p.perKm === null ? '-' : fmtMoney(p.perKm)}</td><td>${p.oil}</td></tr>`).join('')}</tbody></table></div>
+      <hr class="sep"><div class="panel-title">المصروفات حسب النوع</div>
+      <div class="table-wrap"><table><thead><tr><th>النوع</th><th>العدد</th><th>الإجمالي</th></tr></thead><tbody>${(() => {
+        const m = {}; exps.forEach(x => { const k = tName(x); (m[k] = m[k] || { n: 0, s: 0 }); m[k].n++; m[k].s += num(x.amount); });
+        const r = Object.entries(m).sort((a, b) => b[1].s - a[1].s);
+        return r.length ? r.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.n}</td><td>${fmtMoney(v.s)}</td></tr>`).join('') : '<tr class="empty-row"><td colspan="3">لا توجد بيانات</td></tr>';
+      })()}</tbody></table></div>`;
   };
   document.getElementById('repRun').addEventListener('click', run);
-  document.getElementById('repExport').addEventListener('click', ()=>{
-    const {logs, exps} = run();
-    const logCsv = toCSV(logs.map(l=>({التاريخ:l.date, السيارة:vehicleById(l.vehicleId)?.name||'', الكيلومتر_المقطوع:l.distance, تغيير_زيت:l.oilChanged?'نعم':'لا'})));
-    downloadFile('تقرير_القراءات.csv', logCsv);
-    const expCsv = toCSV(exps.map(x=>({التاريخ:x.date, السيارة:vehicleById(x.vehicleId)?.name||'', النوع:expTypeById(x.expenseTypeId)?.name||'', المبلغ:x.amount})));
-    downloadFile('تقرير_المصروفات.csv', expCsv);
+  ['repVehicle', 'repFrom', 'repTo'].forEach(id => document.getElementById(id).addEventListener('change', run));
+  document.getElementById('repExport').addEventListener('click', () => {
+    run();
+    if (!last.logs.length && !last.exps.length) { toast('لا توجد بيانات'); return; }
+    downloadFile('ملخص_السيارات.csv', toCSV(last.perVeh.map(p => ({ السيارة: p.name, الكيلومترات: p.km, المصروفات: p.amt, تكلفة_كم: p.perKm === null ? '' : p.perKm.toFixed(2), تغييرات_الزيت: p.oil }))));
+    if (last.logs.length) downloadFile('تقرير_القراءات.csv', toCSV(last.logs.map(l => ({ التاريخ: l.date, السيارة: vName(l), الخط: lName(l), المسافة: l.distance, تغيير_زيت: l.oilChanged ? 'نعم' : 'لا' }))));
+    if (last.exps.length) downloadFile('تقرير_المصروفات.csv', toCSV(last.exps.map(x => ({ التاريخ: x.date, السيارة: vName(x), الخط: lName(x), النوع: tName(x), المبلغ: x.amount, الإيصال: x.receiptNo || '' }))));
   });
   run();
 }
 
-/* ---------------- Alerts ---------------- */
-function renderAlerts(main){
+/* ================= ALERTS ================= */
+function renderAlerts(main) {
   const alerts = allAlerts();
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>🔔 التنبيهات</h1><p>تنبيهات انتهاء التراخيص ومواعيد تغيير الزيت</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>🔔 التنبيهات</h1><p>انتهاء التراخيص، موعد تغيير الزيت، والسيارات اللي مفيش لها قراءة</p></div></div>
     <div class="panel">
-      <div class="panel-title">إعدادات التنبيهات</div>
+      <div class="panel-title">إعدادات التنبيهات <span class="file-note" style="margin:0">(0 = إيقاف التنبيه)</span></div>
       <div class="form-grid">
-        <div class="field"><label>التنبيه بالرخصة قبل الانتهاء بعدد أيام</label><input type="number" id="setLicenseDays" value="${SETTINGS.licenseAlertDays}"></div>
-        <div class="field"><label>حد الكيلومترات لتغيير الزيت</label><input type="number" id="setOilKm" value="${SETTINGS.oilChangeThreshold}"></div>
+        <div class="field"><label>تنبيه الرخصة قبل الانتهاء بعدد أيام</label><input type="number" min="0" id="setLicenseDays" value="${esc(SETTINGS.licenseAlertDays)}"></div>
+        <div class="field"><label>حد الكيلومترات لتغيير الزيت</label><input type="number" min="0" id="setOilKm" value="${esc(SETTINGS.oilChangeThreshold)}"></div>
+        <div class="field"><label>تنبيه لو مفيش قراءة بقالها (أيام)</label><input type="number" min="0" id="setMissing" value="${esc(SETTINGS.missingReadingDays)}"></div>
         <div class="field" style="align-self:end"><button class="btn btn-primary" id="saveSettingsBtn">حفظ الإعدادات</button></div>
       </div>
     </div>
     <div class="panel">
       <div class="panel-title">التنبيهات الحالية <span class="badge-count">${alerts.length}</span></div>
-      ${alerts.length===0?`<div class="section-desc">لا توجد تنبيهات حالياً 🎉</div>`:alerts.map(a=>`
-        <div class="alert-item ${a.level}">
-          <span class="alert-icon">${a.level==='danger'?'⛔':'⚠️'}</span>
-          <div><div class="alert-title">${esc(a.title)}</div><div class="alert-sub">${esc(a.sub)}</div></div>
-        </div>
-      `).join('')}
-    </div>
-  `;
-  document.getElementById('saveSettingsBtn').addEventListener('click', async ()=>{
-    SETTINGS.licenseAlertDays = Number(document.getElementById('setLicenseDays').value)||30;
-    SETTINGS.oilChangeThreshold = Number(document.getElementById('setOilKm').value)||5000;
-    await saveSettings(); toast('تم حفظ الإعدادات'); renderView();
+      ${alerts.length === 0 ? '<div class="section-desc">لا توجد تنبيهات حالياً 🎉</div>' : alerts.map(a => `
+        <div class="alert-item ${a.level}"><span class="alert-icon">${a.level === 'danger' ? '⛔' : '⚠️'}</span>
+        <div><div class="alert-title">${esc(a.title)}</div><div class="alert-sub">${esc(a.sub)}</div></div></div>`).join('')}
+    </div>`;
+  document.getElementById('saveSettingsBtn').addEventListener('click', async () => {
+    const rd = (id, d) => Math.max(0, num(document.getElementById(id).value, d));
+    SETTINGS.licenseAlertDays = rd('setLicenseDays', 30); SETTINGS.oilChangeThreshold = rd('setOilKm', 5000); SETTINGS.missingReadingDays = rd('setMissing', 3);
+    if (await saveSettings()) { await logAudit('update', 'settings', 'تعديل إعدادات التنبيهات'); toast('تم حفظ الإعدادات'); renderView(); }
   });
 }
 
-/* ---------------- Import / Export ---------------- */
-function toCSV(arr){
-  if(!arr.length) return '';
-  const headers = Object.keys(arr[0]);
-  const lines = [headers.join(',')];
-  arr.forEach(row=>{
-    lines.push(headers.map(h=>{
-      let v = row[h]==null?'':String(row[h]);
-      if(v.includes(',')||v.includes('"')||v.includes('\n')) v = '"'+v.replace(/"/g,'""')+'"';
-      return v;
-    }).join(','));
-  });
-  return '\uFEFF'+lines.join('\n');
-}
-function parseCSV(text){
-  const lines = text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(l=>l.trim().length);
-  if(!lines.length) return [];
-  const headers = lines[0].split(',').map(h=>h.trim());
-  return lines.slice(1).map(line=>{
-    const cells = line.split(',');
-    const obj = {};
-    headers.forEach((h,i)=>obj[h]=(cells[i]||'').trim());
-    return obj;
-  });
-}
-function downloadFile(filename, content, mime='text/csv;charset=utf-8'){
-  const blob = new Blob([content], {type:mime});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = filename;
-  document.body.appendChild(a); a.click(); a.remove();
-  URL.revokeObjectURL(url);
-}
-
-function renderImportExport(main){
+/* ================= IMPORT / EXPORT ================= */
+const HMAP = (() => {
+  const m = { code: ['code', 'الكود', 'كود'], name: ['name', 'الاسم', 'اسمالسيارة'], plateNumber: ['platenumber', 'رقمالسيارة', 'رقماللوحة'],
+    vType: ['vtype', 'النوع', 'نوعالسيارة'], model: ['model', 'الموديل', 'موديلالسيارة'], color: ['color', 'اللون', 'لونالسيارة'],
+    licenseDate: ['licensedate', 'تاريخالترخيص', 'انتهاءالترخيص'] };
+  const out = {}; Object.entries(m).forEach(([k, arr]) => arr.forEach(a => out[a] = k)); return out;
+})();
+function renderImportExport(main) {
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>📥 استيراد وتصدير البيانات</h1><p>تصدير الجداول كملفات CSV أو استيراد بيانات سيارات جديدة</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>📥 استيراد وتصدير البيانات</h1><p>تصدير الجداول CSV أو استيراد سيارات جديدة</p></div></div>
     <div class="two-col">
-      <div class="panel">
-        <div class="panel-title">تصدير CSV</div>
-        <div class="mini-list">
-          <div class="mini-row"><span>السيارات</span><button class="btn btn-outline btn-sm" data-exp="vehicles">تصدير</button></div>
-          <div class="mini-row"><span>القراءات اليومية</span><button class="btn btn-outline btn-sm" data-exp="dailyLogs">تصدير</button></div>
-          <div class="mini-row"><span>المصروفات</span><button class="btn btn-outline btn-sm" data-exp="expenses">تصدير</button></div>
-        </div>
-      </div>
-      <div class="panel">
-        <div class="panel-title">استيراد سيارات من CSV</div>
-        <p class="section-desc">الأعمدة المطلوبة: code, name, plateNumber, vType, model, licenseDate</p>
+      <div class="panel"><div class="panel-title">تصدير CSV</div><div class="mini-list">
+        <div class="mini-row"><span>السيارات</span><button class="btn btn-outline btn-sm" data-exp="vehicles">تصدير</button></div>
+        <div class="mini-row"><span>القراءات اليومية</span><button class="btn btn-outline btn-sm" data-exp="dailyLogs">تصدير</button></div>
+        <div class="mini-row"><span>المصروفات</span><button class="btn btn-outline btn-sm" data-exp="expenses">تصدير</button></div>
+      </div></div>
+      <div class="panel"><div class="panel-title">استيراد سيارات من CSV</div>
+        <p class="section-desc">الأعمدة (عربي أو إنجليزي): الكود، الاسم، رقم السيارة، النوع، الموديل، اللون، تاريخ الترخيص. السيارات المكررة (نفس رقم اللوحة) بتتخطى.</p>
+        <button class="btn btn-outline btn-sm" id="tplBtn" style="margin-bottom:10px">تحميل قالب جاهز</button><br>
         <input type="file" id="importFile" accept=".csv">
         <div class="form-actions"><button class="btn btn-primary" id="importBtn">استيراد</button></div>
-        <div id="importResult" class="section-desc"></div>
+        <div id="importResult" style="font-size:12.5px;margin-top:10px;line-height:1.9"></div>
       </div>
-    </div>
-  `;
-  main.querySelectorAll('[data-exp]').forEach(b=>b.addEventListener('click', ()=>{
-    const kind = b.dataset.exp;
-    let data, name;
-    if(kind==='vehicles'){ data = DEFS.vehicles.map(v=>({code:v.code,name:v.name,plateNumber:v.plateNumber,vType:v.vType,model:v.model,color:v.color,licenseDate:v.licenseDate})); name='السيارات.csv'; }
-    if(kind==='dailyLogs'){ data = MOV.dailyLogs.map(l=>({date:l.date, vehicle:vehicleById(l.vehicleId)?.name||'', odometerYesterday:l.odometerYesterday, odometerToday:l.odometerToday, distance:l.distance, oilChanged:l.oilChanged?'نعم':'لا', notes:l.notes})); name='القراءات_اليومية.csv'; }
-    if(kind==='expenses'){ data = MOV.expenses.map(x=>({date:x.date, vehicle:vehicleById(x.vehicleId)?.name||'', type:expTypeById(x.expenseTypeId)?.name||'', amount:x.amount, notes:x.notes})); name='المصروفات.csv'; }
-    if(!data.length){ toast('لا توجد بيانات للتصدير'); return; }
+    </div>`;
+  if (!(currentUser.isAdmin || (currentUser.permissions || []).includes('vehicles'))) {
+    document.getElementById('importBtn').disabled = true; document.getElementById('importFile').disabled = true;
+    document.getElementById('importResult').textContent = 'الاستيراد محتاج صلاحية "السيارات" — اطلبيها من المدير. التصدير متاح.';
+  }
+  main.querySelectorAll('[data-exp]').forEach(b => b.addEventListener('click', () => {
+    const k = b.dataset.exp; let data, name;
+    if (k === 'vehicles') { data = DEFS.vehicles.map(v => ({ code: v.code, name: v.name, plateNumber: v.plateNumber, vType: v.vType || '', model: v.model || '', color: v.color || '', licenseDate: v.licenseDate || '' })); name = 'السيارات.csv'; }
+    if (k === 'dailyLogs') { data = [...MOV.dailyLogs].sort(logCmp).map(l => ({ date: l.date, vehicle: vName(l), odometerYesterday: l.odometerYesterday, odometerToday: l.odometerToday, distance: l.distance, oilChanged: l.oilChanged ? 'نعم' : 'لا', notes: l.notes || '', enteredBy: l.createdBy || '' })); name = 'القراءات_اليومية.csv'; }
+    if (k === 'expenses') { data = [...MOV.expenses].sort((a, b) => a.date.localeCompare(b.date)).map(x => ({ date: x.date, vehicle: vName(x), type: tName(x), amount: x.amount, receiptNo: x.receiptNo || '', notes: x.notes || '', enteredBy: x.createdBy || '' })); name = 'المصروفات.csv'; }
+    if (!data.length) { toast('لا توجد بيانات للتصدير'); return; }
     downloadFile(name, toCSV(data));
   }));
-  document.getElementById('importBtn').addEventListener('click', async ()=>{
-    const file = document.getElementById('importFile').files[0];
-    if(!file){ toast('اختر ملف CSV أولاً'); return; }
-    const text = await file.text();
-    const rows = parseCSV(text);
-    let count = 0;
-    rows.forEach(r=>{
-      if(!r.name && !r.plateNumber) return;
-      DEFS.vehicles.push({
-        id: uid(), code: r.code||nextCode('vehicles'), name: r.name||'', plateNumber: r.plateNumber||'',
-        vType: r.vType||'', model: r.model||'', color: r.color||'', licenseDate: r.licenseDate||'',
-        lineId:null, driverId:null, assignDate:'', distributorName:'', photo:null
-      });
-      count++;
+  document.getElementById('tplBtn').addEventListener('click', () => downloadFile('قالب_السيارات.csv', toCSV([{ code: '1', name: 'سيارة 1', plateNumber: 'أ ب ج 1234', vType: 'ميني فان', model: '2022', color: 'أبيض', licenseDate: '2027-01-31' }])));
+  document.getElementById('importBtn').addEventListener('click', async () => {
+    const file = document.getElementById('importFile').files[0], out = document.getElementById('importResult');
+    if (!file) { toast('اختاري ملف CSV أولاً'); return; }
+    const rows = parseCSV(await file.text());
+    if (!rows.length) { out.innerHTML = '<span style="color:var(--danger)">الملف فاضي أو شكله غير صحيح.</span>'; return; }
+    const known = Object.keys(rows[0]).map(h => HMAP[h.toLowerCase().replace(/[\s_]/g, '')]).filter(Boolean);
+    if (!known.includes('name') && !known.includes('plateNumber')) { out.innerHTML = '<span style="color:var(--danger)">ما لقيتش عمود "الاسم" أو "رقم السيارة" — استخدمي القالب الجاهز.</span>'; return; }
+    let added = 0, dup = 0; const rej = [];
+    const plates = new Set(DEFS.vehicles.map(v => normPlate(v.plateNumber)));
+    const codes = new Set(DEFS.vehicles.map(v => String(v.code || '').toLowerCase()));
+    rows.forEach((raw, i) => {
+      const r = {}; Object.entries(raw).forEach(([h, v]) => { const k = HMAP[h.toLowerCase().replace(/[\s_]/g, '')]; if (k) r[k] = v; });
+      if (!r.name && !r.plateNumber) { rej.push(`صف ${i + 2}: لا اسم ولا رقم سيارة`); return; }
+      if (!r.plateNumber) { rej.push(`صف ${i + 2}: رقم السيارة ناقص`); return; }
+      if (plates.has(normPlate(r.plateNumber))) { dup++; return; }
+      let lic = ''; if (r.licenseDate) { lic = normDate(r.licenseDate); if (!lic) { rej.push(`صف ${i + 2}: تاريخ الترخيص "${r.licenseDate}" غير صالح`); return; } }
+      let code = String(r.code || '').trim(); if (!code || codes.has(code.toLowerCase())) code = nextCode('vehicles');
+      plates.add(normPlate(r.plateNumber)); codes.add(code.toLowerCase());
+      DEFS.vehicles.push(stamp({ id: uid(), code, name: r.name || r.plateNumber, plateNumber: r.plateNumber, vType: r.vType || '', model: r.model || '', color: r.color || '', licenseDate: lic, lineId: null, driverId: null, assignDate: '', distributorName: '', photo: null }, true));
+      added++;
     });
-    await saveDefs();
-    document.getElementById('importResult').textContent = `تم استيراد ${count} سيارة بنجاح`;
-    toast('تم الاستيراد');
+    if (added) { await saveDefs(); await logAudit('import', 'vehicles', `استيراد ${added} سيارة`); }
+    out.innerHTML = `✅ تمت إضافة <b>${added}</b> سيارة<br>⏭️ تم تخطي <b>${dup}</b> مكررة<br>${rej.length ? `❌ مرفوض <b>${rej.length}</b>:<br>` + rej.slice(0, 8).map(esc).join('<br>') + (rej.length > 8 ? '<br>...' : '') : ''}`;
+    toast(added ? 'تم الاستيراد' : 'لم تتم إضافة أي سيارة');
   });
 }
 
-/* ---------------- Backup ---------------- */
-function renderBackup(main){
+/* ================= BACKUP ================= */
+function validateBackup(b) {
+  if (!b || typeof b !== 'object') return 'الملف مش نسخة احتياطية صالحة';
+  if (!b.definitions || !b.movements) return 'الملف ناقص: مفيش definitions أو movements';
+  const arr = (o, k) => Array.isArray(o[k]) ? null : `الحقل ${k} مش موجود أو شكله غلط`;
+  for (const k of ['vehicles', 'drivers', 'lines', 'expenseTypes']) { const e = arr(b.definitions, k); if (e) return e; }
+  for (const k of ['dailyLogs', 'expenses']) { const e = arr(b.movements, k); if (e) return e; }
+  if (b.definitions.vehicles.some(v => !v || !v.id || !(v.name || v.plateNumber))) return 'فيه سيارة بدون معرّف أو اسم';
+  if (b.movements.dailyLogs.some(l => !l || !l.id || !l.date || !l.vehicleId)) return 'فيه قراءة ناقصة (تاريخ/سيارة)';
+  if (b.movements.expenses.some(x => !x || !x.id || !x.date || !x.vehicleId)) return 'فيه مصروف ناقص (تاريخ/سيارة)';
+  return null;
+}
+function renderBackup(main) {
   main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>💾 النسخ الاحتياطي</h1><p>حفظ نسخة كاملة من بيانات النظام أو استرجاعها</p></div></div>
+    <div class="topbar"><div class="welcome"><h1>💾 النسخ الاحتياطي</h1><p>نسخة من بيانات التشغيل (من غير حسابات المستخدمين وكلمات المرور)</p></div></div>
     <div class="two-col">
-      <div class="panel">
-        <div class="panel-title">تصدير نسخة احتياطية</div>
-        <p class="section-desc">يتم تصدير جميع التعريفات والحركة اليومية والإعدادات في ملف واحد.</p>
-        <button class="btn btn-primary" id="backupExportBtn">تنزيل نسخة احتياطية (JSON)</button>
-      </div>
-      <div class="panel">
-        <div class="panel-title">استرجاع نسخة احتياطية</div>
-        <p class="section-desc">سيتم استبدال البيانات الحالية بالكامل بالبيانات الموجودة في الملف.</p>
+      <div class="panel"><div class="panel-title">تصدير نسخة احتياطية</div>
+        <p class="section-desc">بيشمل السيارات والسائقين والخطوط والأنواع والقراءات والمصروفات والإعدادات. حسابات المستخدمين مش داخلة.</p>
+        <button class="btn btn-primary" id="backupExportBtn">تنزيل نسخة احتياطية (JSON)</button></div>
+      <div class="panel"><div class="panel-title">استرجاع نسخة احتياطية</div>
+        <p class="section-desc">بيستبدل بيانات التشغيل الحالية بالكامل. حسابات المستخدمين بتفضل زي ما هي.</p>
         <input type="file" id="backupFile" accept=".json">
-        <div class="form-actions"><button class="btn btn-outline" id="backupImportBtn">استرجاع من الملف</button></div>
-      </div>
+        <div class="form-actions"><button class="btn btn-outline" id="backupImportBtn">استرجاع من الملف</button></div></div>
     </div>
-    <div class="panel">
-      <div class="panel-title" style="color:var(--danger)">منطقة الخطر</div>
-      <p class="section-desc">حذف جميع بيانات النظام نهائياً (لا يمكن التراجع).</p>
-      <button class="btn btn-danger" id="wipeBtn">مسح جميع البيانات</button>
-    </div>
-  `;
-  document.getElementById('backupExportBtn').addEventListener('click', ()=>{
-    const backup = { definitions: DEFS, movements: MOV, settings: SETTINGS, exportedAt: new Date().toISOString() };
-    downloadFile('نسخة_احتياطية_'+todayStr()+'.json', JSON.stringify(backup, null, 2), 'application/json');
+    <div class="panel"><div class="panel-title" style="color:var(--danger)">منطقة الخطر</div>
+      <p class="section-desc">مسح كل بيانات التشغيل (السيارات والحركة). المستخدمون مش بيتمسحوا. اعملي نسخة احتياطية الأول.</p>
+      <button class="btn btn-danger" id="wipeBtn">مسح بيانات التشغيل</button></div>`;
+  document.getElementById('backupExportBtn').addEventListener('click', () => {
+    const { users, ...defs } = DEFS;
+    downloadFile('نسخة_احتياطية_' + todayStr() + '.json', JSON.stringify({ schema: 2, exportedAt: new Date().toISOString(), definitions: defs, movements: MOV, settings: SETTINGS }, null, 2), 'application/json');
   });
-  document.getElementById('backupImportBtn').addEventListener('click', async ()=>{
+  document.getElementById('backupImportBtn').addEventListener('click', async () => {
     const file = document.getElementById('backupFile').files[0];
-    if(!file){ toast('اختر ملف نسخة احتياطية أولاً'); return; }
-    if(!confirm('سيتم استبدال جميع البيانات الحالية. هل تريد المتابعة؟')) return;
-    try{
-      const text = await file.text();
-      const backup = JSON.parse(text);
-      if(backup.definitions) DEFS = backup.definitions;
-      if(backup.movements) MOV = backup.movements;
-      if(backup.settings) SETTINGS = backup.settings;
-      await saveDefs(); await saveMov(); await saveSettings();
-      toast('تم استرجاع النسخة الاحتياطية بنجاح');
-      renderApp();
-    }catch(e){ toast('ملف غير صالح'); }
+    if (!file) { toast('اختاري ملف نسخة احتياطية أولاً'); return; }
+    let b; try { b = JSON.parse(await file.text()); } catch (_) { toast('الملف مش JSON صالح'); return; }
+    const err = validateBackup(b); if (err) { toast('❌ ' + err); return; }
+    const d = b.definitions, m = b.movements;
+    const word = prompt(`هيتم استبدال: ${DEFS.vehicles.length} سيارة و${MOV.dailyLogs.length} قراءة و${MOV.expenses.length} مصروف\nبـ: ${d.vehicles.length} سيارة و${m.dailyLogs.length} قراءة و${m.expenses.length} مصروف\n\nاكتبي كلمة "استرجاع" للتأكيد:`);
+    if (word !== 'استرجاع') { toast('تم الإلغاء'); return; }
+    DEFS.vehicles = d.vehicles.map(v => ({ ...v, photo: safePhoto(v.photo) || null }));
+    DEFS.drivers = d.drivers; DEFS.lines = d.lines; DEFS.expenseTypes = d.expenseTypes;
+    MOV.dailyLogs = m.dailyLogs; MOV.expenses = m.expenses;
+    DEFS.vehicles.forEach(v => recalcLogs(v.id));
+    await saveDefs(); await saveMov();
+    if (b.settings && typeof b.settings === 'object') { SETTINGS = { ...SETTINGS, ...b.settings }; await saveSettings(); }
+    await logAudit('import', 'backup', 'استرجاع نسخة احتياطية');
+    toast('تم الاسترجاع'); renderView();
   });
-  document.getElementById('wipeBtn').addEventListener('click', async ()=>{
-    if(!confirm('هل أنت متأكد من مسح جميع البيانات؟ هذا الإجراء لا يمكن التراجع عنه.')) return;
-    if(!confirm('تأكيد نهائي: سيتم فقد جميع البيانات نهائياً.')) return;
-    DEFS = { vehicles: [], drivers: [], lines: [], expenseTypes: [] };
-    MOV = { dailyLogs: [], expenses: [] };
-    SETTINGS = { oilChangeThreshold: 5000, licenseAlertDays: 30 };
-    await saveDefs(); await saveMov(); await saveSettings();
-    toast('تم مسح جميع البيانات');
-    renderApp();
+  document.getElementById('wipeBtn').addEventListener('click', async () => {
+    const word = prompt('هيتم مسح كل السيارات والقراءات والمصروفات والسائقين والخطوط والأنواع.\nاكتبي كلمة "مسح" للتأكيد:');
+    if (word !== 'مسح') { toast('تم الإلغاء'); return; }
+    DEFS.vehicles = []; DEFS.drivers = []; DEFS.lines = []; DEFS.expenseTypes = []; MOV.dailyLogs = []; MOV.expenses = [];
+    await saveDefs(); await saveMov(); await logAudit('wipe', 'all', 'مسح بيانات التشغيل');
+    toast('تم المسح'); renderView();
   });
 }
 
-/* ---------------- Init ---------------- */
-(async function init(){
-  await loadState();
-  if(!DEFS.users || DEFS.users.length===0){
-    const adminHash = await hashPassword('admin123');
-    DEFS.users = [{ id: uid(), username:'admin', passwordHash: adminHash, isAdmin:true, permissions: ALL_VIEW_IDS, active:true }];
-    await saveDefs();
-  }
-  try{
-    const savedId = localStorage.getItem('fleet_uid');
-    const u = savedId && DEFS.users.find(x=>x.id===savedId && x.active!==false);
-    if(u) currentUser = { id:u.id, username:u.username, isAdmin:!!u.isAdmin, permissions:u.permissions||[] };
-  }catch(_){}
+/* ================= AUDIT ================= */
+const ACT = { create: 'إضافة', update: 'تعديل', delete: 'حذف', restore: 'استرجاع', import: 'استيراد', wipe: 'مسح' };
+const ENT = { vehicles: 'سيارة', drivers: 'سائق', lines: 'خط توزيع', expenseTypes: 'نوع مصروف', dailyLogs: 'قراءة', expenses: 'مصروف', users: 'مستخدم', settings: 'إعدادات', backup: 'نسخة احتياطية', all: 'الكل' };
+function renderAudit(main) {
+  const rows = [...AUDIT].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 300);
+  main.innerHTML = `
+    <div class="topbar"><div class="welcome"><h1>🧾 سجل العمليات</h1><p>مين عمل إيه ومتى (آخر 300 عملية) — الحذف ممكن يتسترجع</p></div></div>
+    <div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>الوقت</th><th>المستخدم</th><th>العملية</th><th>النوع</th><th>التفاصيل</th><th></th></tr></thead>
+      <tbody>${rows.length === 0 ? '<tr class="empty-row"><td colspan="6">لا توجد عمليات مسجلة</td></tr>' : rows.map(a => `<tr>
+        <td>${esc(new Date(a.at).toLocaleString('ar-EG'))}</td><td>${esc(a.by)}</td>
+        <td><span class="pill ${a.action === 'delete' || a.action === 'wipe' ? 'pill-danger' : 'pill-ok'}">${esc(ACT[a.action] || a.action)}</span></td>
+        <td>${esc(ENT[a.entity] || a.entity)}</td><td style="white-space:normal">${esc(a.label)}</td>
+        <td>${a.action === 'delete' && a.snap && ['vehicles', 'drivers', 'lines', 'expenseTypes', 'dailyLogs', 'expenses'].includes(a.entity) ? `<button class="btn btn-outline btn-sm" data-restore="${a.id}">استرجاع</button>` : ''}</td></tr>`).join('')}</tbody>
+    </table></div></div>`;
+  main.querySelectorAll('[data-restore]').forEach(b => b.addEventListener('click', async () => {
+    const a = AUDIT.find(x => x.id === b.dataset.restore); if (!a) return;
+    const arr = COLS[a.entity].get();
+    if (arr.some(x => x.id === a.snap.id)) { toast('السجل ده موجود بالفعل'); return; }
+    if (a.entity === 'dailyLogs') {
+      const msg = validateReading(a.snap.vehicleId, a.snap.date, num(a.snap.odometerToday), null);
+      if (msg) { toast('مينفعش الاسترجاع: ' + msg); return; }
+    }
+    arr.push(a.snap);
+    if (a.entity === 'dailyLogs') recalcLogs(a.snap.vehicleId);
+    if (['vehicles', 'drivers', 'lines', 'expenseTypes'].includes(a.entity)) await saveDefs(); else await saveMov();
+    await logAudit('restore', a.entity, a.label); toast('تم الاسترجاع'); renderView();
+  }));
+}
+
+/* ================= INIT ================= */
+/* ================= SIGN-IN STATE ================= */
+async function handleSignedOut() {
+  detachListeners();
+  currentUser = null; appReady = true; firstRunAllowed = false;
+  try { localStorage.removeItem('fleet_login_at'); } catch (_) { }
+  try {
+    const s = await getDocFromServer(doc(db, 'fleet_meta', 'init'));
+    dbError = null;
+    if (!s.exists()) {
+      // the setup screen is only for a system we can PROVE is empty
+      let empty = false, listed = true;
+      try { empty = (await getDocs(collection(db, COL_PREFIX + 'users'))).empty; } catch (_) { listed = false; }
+      firstRunAllowed = listed && empty;
+      if (!firstRunAllowed) loginNote = listed
+        ? 'النظام فيه بيانات لكن علامة الإعداد fleet_meta/init ناقصة — سجّلي دخول المدير الأول وهتتصلّح تلقائيًا. محدش يعمل حساب جديد.'
+        : 'النظام لسه ما اتهيّأش والقواعد مقفولة — مينفعش الإعداد الأول من هنا. وقّفي وراجعي المسؤول.';
+    }
+  } catch (e) { console.error(e); dbError = 'تعذر الاتصال بقاعدة البيانات — اتأكدي من النت وجرّبي تاني.'; }
+  currentView = 'dashboard';
   renderApp();
+}
+
+async function handleSignedIn(fbUser) {
+  if (!fbUser) return handleSignedOut();
+  let ud = null, netFail = false;
+  try { const s = await getDoc(doc(db, COL_PREFIX + 'users', fbUser.uid)); ud = s.exists() ? s.data() : null; }
+  catch (e) { console.error(e); netFail = isNetErr(e); }
+  if (!ud && netFail) { currentUser = null; appReady = true; dbError = 'مفيش اتصال بالإنترنت — أول فتح على الجهاز ده محتاج نت.'; renderApp(); return; }
+  const loginAt = +(localStorage.getItem('fleet_login_at') || 0);
+  if (loginAt && Date.now() - loginAt > 12 * 3600 * 1000) { await secureSignOut({ interactive: false, note: 'انتهت الجلسة — سجّلي الدخول من جديد' }); return; }
+  if (!ud || ud.active === false) { await secureSignOut({ interactive: false, note: 'الحساب ده مش مفعّل أو اتحذف — تواصلي مع المدير' }); return; }
+  currentUser = { id: ud.id, username: ud.username, isAdmin: !!ud.isAdmin, permissions: ud.permissions || [], mustChange: !!ud.mustChange || pendingMustChange };
+  pendingMustChange = false; firstRunAllowed = false; loginNote = '';
+  detachListeners();
+  await attachListeners(currentUser.isAdmin);
+  appReady = true;
+  if (currentUser.isAdmin) {
+    getDoc(doc(db, 'fleet_meta', 'init')).then(i => { if (!i.exists()) return setDoc(doc(db, 'fleet_meta', 'init'), { at: new Date().toISOString(), by: 'admin-login' }); }).catch(() => { });
+    if (!currentUser.mustChange) migrateIfNeeded().then(() => repairChains()).catch(() => { });
+  }
+  currentView = currentUser.mustChange ? 'change-password' : 'dashboard';
+  renderApp();
+}
+
+(function init() {
+  if (localStorage.getItem('fleet_wipe') === '1') { wipeLocalData(); return; }   // an earlier wipe was interrupted — finish it first
+  try { const n = sessionStorage.getItem('fleet_note'); if (n) { loginNote = n; sessionStorage.removeItem('fleet_note'); } } catch (_) { }
+  onAuthStateChanged(auth, fbUser => { if (authBusy) return; handleSignedIn(fbUser); });
+  // auto sign-out after 30 min without activity (shared devices)
+  let lastActive = Date.now();
+  ['click', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true }));
+  setInterval(() => {
+    if (currentUser && Date.now() - lastActive > 30 * 60 * 1000) secureSignOut({ interactive: false, note: 'تم تسجيل الخروج تلقائيًا لعدم النشاط' });
+  }, 30000);
 })();
+
 </script>
 </body>
 </html>

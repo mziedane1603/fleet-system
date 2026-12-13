@@ -1,0 +1,103 @@
+// STRICT rules (stage 2). Deploy ONLY after every user has logged in once with the new version
+// (the users screen shows a "قديم" tag next to anyone who has not been moved yet).
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function myDoc() { return get(/databases/$(database)/documents/fleet_users/$(request.auth.uid)); }
+    function isMember() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/fleet_users/$(request.auth.uid))
+        && myDoc().data.active == true;
+    }
+    function isAdmin() { return isMember() && myDoc().data.isAdmin == true; }
+    function can(page) { return isAdmin() || (isMember() && page in myDoc().data.permissions); }
+    // true only for the very first admin: the setup marker is created in the same commit
+    function setupWindow() {
+      return request.auth != null
+        && !exists(/databases/$(database)/documents/fleet_meta/init)
+        && existsAfter(/databases/$(database)/documents/fleet_meta/init);
+    }
+
+    // ---- accounts ----
+    match /fleet_users/{uid} {
+      allow get: if isAdmin() || (request.auth != null && request.auth.uid == uid);
+      allow list: if isAdmin();
+      allow create: if request.resource.data.id == uid
+                    && (isAdmin()
+                        || (setupWindow() && request.auth.uid == uid && request.resource.data.isAdmin == true));
+      // a user may only clear their own "must change password" flag
+      allow update: if isAdmin()
+                    || (request.auth != null && request.auth.uid == uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChange']));
+      allow delete: if isAdmin();
+    }
+    // login screen: look one username up (no listing)
+    match /fleet_usernames/{h} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin() || setupWindow();
+      allow delete: if isAdmin();
+    }
+
+    // ---- setup marker & settings ----
+    match /fleet_meta/init {
+      allow get: if true;
+      allow create: if request.auth != null;
+      allow update, delete: if false;
+    }
+    match /fleet_meta/settings {
+      allow read: if isMember();
+      allow write: if can('alerts');
+    }
+    match /fleet_meta/migration { allow read, write: if isAdmin(); }
+    match /fleetSystem/{doc} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ---- operations log: append-only, stamped with the server clock and the signed-in user ----
+    match /fleet_audit/{id} {
+      allow read: if isAdmin();
+      allow create: if isMember()
+                    && request.resource.data.id == id
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.by == myDoc().data.username
+                    && request.resource.data.serverAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---- business data: everyone signed in can read, each page's data needs that page's permission ----
+    match /fleet_vehicles/{id} {
+      allow read: if isMember();
+      allow create, update: if can('vehicles') && request.resource.data.id == id;
+      allow delete: if can('vehicles');
+    }
+    match /fleet_drivers/{id} {
+      allow read: if isMember();
+      allow create, update: if can('drivers-lines') && request.resource.data.id == id;
+      allow delete: if can('drivers-lines');
+    }
+    match /fleet_lines/{id} {
+      allow read: if isMember();
+      allow create, update: if can('drivers-lines') && request.resource.data.id == id;
+      allow delete: if can('drivers-lines');
+    }
+    match /fleet_expenseTypes/{id} {
+      allow read: if isMember();
+      allow create, update: if can('expense-types') && request.resource.data.id == id;
+      allow delete: if can('expense-types');
+    }
+    match /fleet_dailyLogs/{id} {
+      allow read: if isMember();
+      allow create, update: if can('daily-log') && request.resource.data.id == id;
+      allow delete: if can('daily-log');
+    }
+    match /fleet_expenses/{id} {
+      allow read: if isMember();
+      allow create, update: if can('expenses') && request.resource.data.id == id;
+      allow delete: if can('expenses');
+    }
+    // everything else is denied
+  }
+}

@@ -97,6 +97,20 @@ button,input,select,textarea{font-family:'Cairo',sans-serif;}
 .stat-sub{font-size:11px;color:var(--muted);}
 .panel{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:18px;margin-bottom:18px;}
 .panel-title{font-size:15px;font-weight:800;color:var(--primary-dark);margin:0 0 14px;display:flex;align-items:center;justify-content:space-between;}
+.mg-tabs{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px}
+.mg-tab{border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:999px;padding:8px 14px;font:inherit;font-size:13px;font-weight:700;white-space:nowrap;cursor:pointer}
+.mg-tab.active{background:var(--primary);color:#fff;border-color:var(--primary)}
+.mg-row{display:flex;align-items:center;gap:10px;margin:7px 0}
+.mg-lab{width:34%;max-width:190px;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mg-track{flex:1;height:18px;background:var(--primary-light);border-radius:6px;overflow:hidden}
+.mg-fill{height:100%;border-radius:6px}
+.mg-val{min-width:84px;font-size:12px;font-weight:800;text-align:end}.mg-val small{display:block;font-weight:600;color:var(--muted)}
+.mg-bad{color:var(--danger);font-weight:800}.mg-good{color:var(--primary);font-weight:800}.mg-muted{color:var(--muted)}
+td.mg-bad{background:#fdeceb}td.mg-good{background:#e4f5f1}
+.mg-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;margin:8px 0}.mg-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:5px}
+.mg-mini{height:5px;background:var(--primary-light);border-radius:4px;margin-top:4px;overflow:hidden}.mg-mini i{display:block;height:100%}
+@media (max-width:700px){.mg-lab{width:30%}}
+
 .bar-chart{display:flex;align-items:flex-end;gap:14px;height:190px;padding-top:10px;}
 .bar-col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:6px;}
 .bar{width:60%;background:var(--primary);border-radius:6px 6px 0 0;min-height:3px;transition:height .3s;}
@@ -234,7 +248,7 @@ async function installApp(){
   if(deferredInstall){ deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall=null; return; }
   showInstallHelp();
 }
-const APP_VERSION = 'v7.2';
+const APP_VERSION = 'v7.3';
 
 window.addEventListener('beforeinstallprompt', e=>{ e.preventDefault(); deferredInstall = e; if(currentUser) renderApp(); });
 let swWaiting = null;
@@ -789,6 +803,7 @@ const NAV = [
   ] },
   { group: 'النظام', items: [
     { id: 'reports', label: 'التقارير', icon: '📊' },
+    { id: 'mgmt', label: 'تقارير الإدارة', icon: '📈' },
     { id: 'alerts', label: 'التنبيهات', icon: '🔔', badge: true },
     { id: 'import-export', label: 'استيراد وتصدير', icon: '📥' },
     { id: 'backup', label: 'النسخ الاحتياطي', icon: '💾', adminOnly: true },
@@ -876,7 +891,7 @@ function renderView() {
   const renderers = {
     'dashboard': renderDashboard, 'vehicles': renderVehicles, 'drivers-lines': renderDriversLines,
     'expense-types': renderExpenseTypes, 'daily-log': renderDailyLog, 'expenses': renderExpenses,
-    'reports': renderReports, 'alerts': renderAlerts, 'import-export': renderImportExport,
+    'reports': renderReports, 'mgmt': renderMgmt, 'alerts': renderAlerts, 'import-export': renderImportExport,
     'backup': renderBackup, 'users-manage': renderUsersManage, 'audit': renderAudit,
     'change-password': renderChangePassword,
   };
@@ -1660,6 +1675,160 @@ function renderReports(main) {
     if (last.exps.length) downloadFile('تقرير_المصروفات.csv', toCSV(last.exps.map(x => ({ التاريخ: x.date, السيارة: vName(x), الخط: lName(x), النوع: tName(x), المبلغ: x.amount, الإيصال: x.receiptNo || '' }))));
   });
   run();
+}
+
+/* ================= MANAGEMENT REPORTS (تقارير الإدارة) ================= */
+const mgState = { tab: 'cost', days: 30, span: 'month' };
+const MG_COL = ['#0f8a72', '#3b8bd4', '#f2b73b', '#8b6bd4', '#f0883e', '#e0524f', '#6b7b78', '#d46b9c'];
+const vLabel = v => v.name || v.plateNumber || 'سيارة';
+const monthKeys = n => { const out = [], d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - (n - 1)); for (let i = 0; i < n; i++) { out.push(d.getFullYear() + '-' + pad2(d.getMonth() + 1)); d.setMonth(d.getMonth() + 1); } return out; };
+const addDays = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); };
+const median = a => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const mgBars = (rows, fmt) => { const mx = Math.max(1, ...rows.map(r => r.val)); return rows.map(r => `<div class="mg-row"><div class="mg-lab" title="${esc(r.label)}">${esc(r.label)}</div><div class="mg-track"><div class="mg-fill" style="width:${Math.max(2, r.val / mx * 100)}%;background:${r.color || 'var(--primary)'}"></div></div><div class="mg-val">${fmt(r.val)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</div></div>`).join(''); };
+function mgTrend(vals, labels) {
+  const W = 320, H = 110, p = 22, mx = Math.max(1, ...vals), st = (W - 2 * p) / Math.max(1, vals.length - 1);
+  const pts = vals.map((v, i) => [p + i * st, H - 24 - (v / mx) * (H - 50)]);
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:520px"><polyline fill="none" stroke="var(--primary)" stroke-width="2.5" points="${pts.map(q => q.join(',')).join(' ')}"/>${pts.map((q, i) => `<circle cx="${q[0]}" cy="${q[1]}" r="3.5" fill="var(--primary)"/><text x="${q[0]}" y="${q[1] - 8}" font-size="10" font-weight="700" text-anchor="middle" fill="var(--text)">${vals[i] ? (vals[i] >= 100 ? Math.round(vals[i]) : vals[i].toFixed(2)) : ''}</text><text x="${q[0]}" y="${H - 6}" font-size="9" text-anchor="middle" fill="var(--muted)">${labels[i]}</text>`).join('')}</svg>`;
+}
+
+/* 1) تكلفة الكيلومتر */
+function mgCost() {
+  const ms = monthKeys(6), vs = activeVehicles(), km = {}, am = {};
+  MOV.dailyLogs.forEach(l => { const m = l.date.slice(0, 7); if (ms.includes(m)) km[l.vehicleId + '|' + m] = (km[l.vehicleId + '|' + m] || 0) + num(l.distance); });
+  MOV.expenses.forEach(x => { const m = x.date.slice(0, 7); if (ms.includes(m)) am[x.vehicleId + '|' + m] = (am[x.vehicleId + '|' + m] || 0) + num(x.amount); });
+  const fleet = ms.map(m => { let k = 0, a = 0; vs.forEach(v => { k += km[v.id + '|' + m] || 0; a += am[v.id + '|' + m] || 0; }); return k > 0 ? a / k : 0; });
+  const cur = ms[ms.length - 1], fc = fleet[fleet.length - 1];
+  const rows = vs.map(v => ms.map((m, i) => { const k = km[v.id + '|' + m] || 0, a = am[v.id + '|' + m] || 0; return { k, a, p: k > 0 ? a / k : null, f: fleet[i] }; }));
+  const curRows = vs.map((v, i) => ({ v, c: rows[i][rows[i].length - 1] })).filter(x => x.c.p !== null).sort((a, b) => b.c.p - a.c.p);
+  const out = curRows.filter(x => fc > 0 && x.c.p > fc * 1.25);
+  const cls = (c) => c.p === null ? '' : (c.f > 0 && c.p > c.f * 1.25 ? 'mg-bad' : (c.f > 0 && c.p < c.f * 0.75 ? 'mg-good' : ''));
+  return `
+    <div class="cards-grid">
+      <div class="stat-card"><div class="stat-label">متوسط تكلفة الكيلومتر (الشهر ده)</div><div class="stat-value">${fc ? fmtMoney(fc) : '-'}</div><div class="stat-sub">ج.م لكل كم، على كل الأسطول</div></div>
+      <div class="stat-card"><div class="stat-label">الشهر اللي فات</div><div class="stat-value">${fleet[fleet.length - 2] ? fmtMoney(fleet[fleet.length - 2]) : '-'}</div><div class="stat-sub">${fc && fleet[fleet.length - 2] ? ((fc / fleet[fleet.length - 2] - 1) * 100 >= 0 ? '▲ ' : '▼ ') + Math.abs((fc / fleet[fleet.length - 2] - 1) * 100).toFixed(0) + '% عن الشهر ده' : ''}</div></div>
+      <div class="stat-card"><div class="stat-label">سيارات أعلى من المتوسط بـ25%+</div><div class="stat-value" style="color:${out.length ? 'var(--danger)' : 'var(--primary)'}">${out.length}</div><div class="stat-sub">الشهر ده</div></div>
+    </div>
+    ${out.length ? out.map(x => `<div class="alert-item danger"><span class="alert-icon">⛔</span><div><div class="alert-title">"${esc(vLabel(x.v))}" تكلفة الكيلومتر ${fmtMoney(x.c.p)} — أعلى من المتوسط بـ${((x.c.p / fc - 1) * 100).toFixed(0)}%</div><div class="alert-sub">${fmtNum(x.c.k)} كم · مصروفات ${fmtMoney(x.c.a)} ج.م</div></div></div>`).join('') : ''}
+    <div class="panel"><div class="panel-title">📉 متوسط تكلفة الكيلومتر — آخر 6 شهور</div>${mgTrend(fleet, ms.map(m => m.slice(2)))}</div>
+    <div class="panel"><div class="panel-title">🚗 تكلفة الكيلومتر لكل سيارة (الشهر ده، الأعلى أولًا)</div>${curRows.length ? mgBars(curRows.map(x => ({ label: vLabel(x.v), val: x.c.p, color: fc && x.c.p > fc * 1.25 ? 'var(--danger)' : (fc && x.c.p < fc * 0.75 ? 'var(--primary)' : 'var(--blue)'), sub: fmtNum(x.c.k) + ' كم' })), v => fmtMoney(v)) : '<div class="section-desc">مفيش كيلومترات متسجلة الشهر ده</div>'}</div>
+    <div class="panel"><div class="panel-title">مقارنة الشهور <span class="file-note" style="margin:0">(أحمر: أعلى من متوسط الأسطول بـ25%+ · أخضر: أقل بـ25%+)</span></div>
+      <div class="table-wrap"><table><thead><tr><th>السيارة</th>${ms.map(m => `<th>${m.slice(2)}</th>`).join('')}</tr></thead><tbody>${vs.map((v, i) => `<tr><td>${esc(vLabel(v))}</td>${rows[i].map(c => `<td class="${cls(c)}">${c.p === null ? '-' : fmtMoney(c.p)}</td>`).join('')}</tr>`).join('') || '<tr class="empty-row"><td colspan="7">لا توجد سيارات</td></tr>'}
+      <tr style="font-weight:800"><td>متوسط الأسطول</td>${fleet.map(f => `<td>${f ? fmtMoney(f) : '-'}</td>`).join('')}</tr></tbody></table></div></div>`;
+}
+
+/* 2) التكلفة الإجمالية */
+function mgTotal() {
+  const t = todayStr(), mo = t.slice(0, 7), yr = t.slice(0, 4), pm = monthKeys(2)[0], span = mgState.span, pre = span === 'year' ? yr : mo;
+  const vs = activeVehicles(), types = {}; let monthTot = 0, lastTot = 0, ytd = 0;
+  const perV = {}; vs.forEach(v => perV[v.id] = { v, mo: 0, lm: 0, yr: 0, sp: 0, t: {} });
+  MOV.expenses.forEach(x => {
+    const a = num(x.amount), d = x.date, tn = tName(x), o = perV[x.vehicleId];
+    if (d.startsWith(mo)) monthTot += a; if (d.startsWith(pm)) lastTot += a; if (d.startsWith(yr)) ytd += a;
+    if (d.startsWith(pre)) { types[tn] = (types[tn] || 0) + a; if (o) { o.t[tn] = (o.t[tn] || 0) + a; o.sp += a; } }
+    if (o) { if (d.startsWith(mo)) o.mo += a; if (d.startsWith(pm)) o.lm += a; if (d.startsWith(yr)) o.yr += a; }
+  });
+  const tList = Object.entries(types).sort((a, b) => b[1] - a[1]), colOf = {}; tList.forEach(([k], i) => colOf[k] = MG_COL[i % MG_COL.length]);
+  const spTot = tList.reduce((s, x) => s + x[1], 0), rows = Object.values(perV).sort((a, b) => b.sp - a.sp);
+  const ms12 = monthKeys(12), m12 = ms12.map(m => MOV.expenses.filter(x => x.date.startsWith(m)).reduce((s, x) => s + num(x.amount), 0));
+  const chg = lastTot ? (monthTot / lastTot - 1) * 100 : null;
+  return `
+    <div class="cards-grid">
+      <div class="stat-card"><div class="stat-label">مصروفات الشهر ده</div><div class="stat-value">${fmtMoney(monthTot)}</div><div class="stat-sub">${chg === null ? '' : (chg >= 0 ? '▲ ' : '▼ ') + Math.abs(chg).toFixed(0) + '% عن الشهر اللي فات'}</div></div>
+      <div class="stat-card"><div class="stat-label">الشهر اللي فات</div><div class="stat-value">${fmtMoney(lastTot)}</div></div>
+      <div class="stat-card"><div class="stat-label">من أول السنة</div><div class="stat-value">${fmtMoney(ytd)}</div><div class="stat-sub">متوسط شهري ${fmtMoney(ytd / (new Date().getMonth() + 1))}</div></div>
+    </div>
+    <div class="panel"><div class="panel-title">📊 إجمالي المصروفات — آخر 12 شهر</div>${mgTrend(m12, ms12.map(m => m.slice(2)))}</div>
+    <div class="panel"><div class="toolbar"><div class="panel-title" style="margin:0">🚗 تكلفة كل سيارة حسب النوع</div>
+      <select id="mgSpan"><option value="month" ${span === 'month' ? 'selected' : ''}>الشهر ده</option><option value="year" ${span === 'year' ? 'selected' : ''}>السنة دي</option></select></div>
+      <div class="mg-legend">${tList.map(([k]) => `<span><i style="background:${colOf[k]}"></i>${esc(k)}</span>`).join('')}</div>
+      ${rows.filter(r => r.sp > 0).map(r => `<div class="mg-row"><div class="mg-lab" title="${esc(vLabel(r.v))}">${esc(vLabel(r.v))}</div><div class="mg-track"><div style="display:flex;height:100%;width:${Math.max(4, r.sp / (rows[0].sp || 1) * 100)}%">${Object.entries(r.t).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<div title="${esc(k)}: ${fmtMoney(v)}" style="width:${v / r.sp * 100}%;background:${colOf[k]}"></div>`).join('')}</div></div><div class="mg-val">${fmtMoney(r.sp)}</div></div>`).join('') || '<div class="section-desc">مفيش مصروفات في الفترة دي</div>'}
+    </div>
+    <div class="panel"><div class="panel-title">المصروفات حسب النوع (${span === 'year' ? 'السنة' : 'الشهر'})</div>${tList.length ? mgBars(tList.map(([k, v]) => ({ label: k, val: v, color: colOf[k], sub: (v / spTot * 100).toFixed(0) + '%' })), v => fmtMoney(v)) : '<div class="section-desc">لا توجد بيانات</div>'}</div>
+    <div class="panel"><div class="panel-title">الإجمالي لكل سيارة</div><div class="table-wrap"><table><thead><tr><th>السيارة</th><th>الشهر ده</th><th>الشهر اللي فات</th><th>من أول السنة</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(vLabel(r.v))}</td><td>${fmtMoney(r.mo)}</td><td>${fmtMoney(r.lm)}</td><td>${fmtMoney(r.yr)}</td></tr>`).join('') || '<tr class="empty-row"><td colspan="4">لا توجد سيارات</td></tr>'}</tbody></table></div></div>`;
+}
+
+/* 3) توقّع الصيانة + الرخص */
+function mgMaint() {
+  const t = todayStr(), th = num(SETTINGS.oilChangeThreshold, 5000), from = addDays(t, -30), vs = activeVehicles();
+  const oil = vs.map(v => {
+    const logs = vehicleLogsSorted(v.id); if (!logs.length) return { v, none: true };
+    const cum = cumulativeAt(v.id, logs[logs.length - 1].id), k30 = logs.filter(l => l.date > from).reduce((s, l) => s + num(l.distance), 0), avg = k30 / 30, rem = th - cum;
+    const days = rem <= 0 ? 0 : (avg > 0 ? Math.ceil(rem / avg) : null);
+    return { v, cum, avg, rem, days, date: days === null ? null : addDays(t, days) };
+  }).sort((a, b) => (a.none ? 1e9 : (a.days === null ? 1e8 : a.days)) - (b.none ? 1e9 : (b.days === null ? 1e8 : b.days)));
+  const lic = vs.filter(v => v.licenseDate).map(v => ({ v, d: daysBetween(t, v.licenseDate) })).sort((a, b) => a.d - b.d), soon = lic.filter(x => x.d <= 90), noLic = vs.filter(v => !v.licenseDate).length;
+  return `
+    <div class="panel"><div class="panel-title">🛢️ توقّع موعد تغيير الزيت <span class="file-note" style="margin:0">(حد التغيير ${fmtNum(th)} كم · المتوسط اليومي من آخر 30 يوم)</span></div>
+      <div class="table-wrap"><table><thead><tr><th>السيارة</th><th>قطعت منذ آخر تغيير</th><th>باقي</th><th>متوسط كم/يوم</th><th>الموعد المتوقع</th></tr></thead><tbody>${oil.map(o => o.none ? `<tr><td>${esc(vLabel(o.v))}</td><td colspan="4" class="mg-muted">مفيش قراءات</td></tr>` : `<tr><td>${esc(vLabel(o.v))}</td><td>${fmtNum(o.cum)} كم<div class="mg-mini"><i style="width:${Math.min(100, o.cum / th * 100)}%;background:${o.cum >= th ? 'var(--danger)' : (o.cum >= th * .8 ? 'var(--orange)' : 'var(--primary)')}"></i></div></td><td>${o.rem <= 0 ? '<b class="mg-bad">متأخر ' + fmtNum(-o.rem) + ' كم</b>' : fmtNum(o.rem) + ' كم'}</td><td>${o.avg > 0 ? fmtNum(o.avg.toFixed(0)) : '-'}</td><td>${o.days === 0 ? '<b class="mg-bad">مستحق الآن</b>' : (o.date ? `${o.date}<small class="mg-muted"> (بعد ${o.days} يوم)</small>` : '<span class="mg-muted">لا تتحرك</span>')}</td></tr>`).join('') || '<tr class="empty-row"><td colspan="5">لا توجد سيارات</td></tr>'}</tbody></table></div></div>
+    <div class="panel"><div class="panel-title">📅 تراخيص السيارات — المنتهية والمنتهية خلال 90 يوم</div>
+      ${soon.length ? soon.map(x => `<div class="alert-item ${x.d <= 0 ? 'danger' : (x.d <= 30 ? 'warn' : '')}"><span class="alert-icon">${x.d < 0 ? '⛔' : (x.d <= 30 ? '⚠️' : '📅')}</span><div><div class="alert-title">${esc(vLabel(x.v))} — ${x.v.licenseDate}</div><div class="alert-sub">${x.d < 0 ? 'منتهية من ' + (-x.d) + ' يوم' : (x.d === 0 ? 'تنتهي النهارده' : 'تنتهي بعد ' + x.d + ' يوم')}</div></div></div>`).join('') : '<div class="section-desc">مفيش تراخيص منتهية أو قريبة الانتهاء خلال 90 يوم 🎉</div>'}
+      ${noLic ? `<div class="file-note">⚠️ ${noLic} سيارة من غير تاريخ ترخيص مسجّل.</div>` : ''}</div>`;
+}
+
+/* 4) كشف الشذوذ */
+function mgAnomalies(days) {
+  const t = todayStr(), from = addDays(t, -days), out = [];
+  const push = (lv, v, date, kind, detail) => out.push({ lv, v, date, kind, detail });
+  activeVehicles().forEach(v => {
+    const logs = vehicleLogsSorted(v.id), pos = logs.map(l => num(l.distance)).filter(d => d > 0), med = median(pos), lim = Math.max(250, med * 4);
+    let zero = 0;
+    logs.forEach((l, i) => {
+      const prev = logs[i - 1], inW = l.date >= from; if (!prev) return;
+      if (num(l.odometerToday) < num(prev.odometerToday) && inW) push('danger', v, l.date, 'العداد رجع لورا', `${fmtNum(prev.odometerToday)} ← ${fmtNum(l.odometerToday)}`);
+      if (num(l.distance) > lim && inW) push('warn', v, l.date, 'قفزة في الكيلومترات', `${fmtNum(l.distance)} كم في قراءة واحدة (المعتاد ~${fmtNum(med)})`);
+      const gap = daysBetween(prev.date, l.date); if (gap > 7 && inW) push('warn', v, l.date, 'فجوة في القراءات', `${gap} يوم بين ${prev.date} و ${l.date}`);
+      if (num(l.distance) === 0) { zero++; if (zero === 3 && inW) push('warn', v, l.date, 'سيارة واقفة', '3 قراءات متتالية من غير أي كيلومترات'); } else zero = 0;
+    });
+  });
+  const byType = {}; MOV.expenses.forEach(x => { (byType[x.expenseTypeId || tName(x)] = byType[x.expenseTypeId || tName(x)] || []).push(num(x.amount)); });
+  const seen = {};
+  MOV.expenses.filter(x => x.date >= from).forEach(x => {
+    const arr = byType[x.expenseTypeId || tName(x)] || [], med = median(arr), a = num(x.amount), v = { name: vName(x) };
+    if (arr.length >= 4 && med > 0 && a > med * 3) push('warn', v, x.date, 'مصروف أعلى من المعتاد', `${tName(x)}: ${fmtMoney(a)} (المعتاد ~${fmtMoney(med)})`);
+    const k = [x.vehicleId, x.date, x.expenseTypeId, a].join('|'); if (seen[k]) push('warn', v, x.date, 'مصروف مكرر', `${tName(x)}: ${fmtMoney(a)} مسجّل أكتر من مرة في نفس اليوم`); seen[k] = 1;
+  });
+  return out.sort((a, b) => (a.lv === 'danger' ? 0 : 1) - (b.lv === 'danger' ? 0 : 1) || b.date.localeCompare(a.date));
+}
+function mgAnomaliesHTML() {
+  const days = mgState.days, list = mgAnomalies(days), kinds = {}; list.forEach(a => kinds[a.kind] = (kinds[a.kind] || 0) + 1);
+  return `
+    <div class="panel"><div class="toolbar"><div class="panel-title" style="margin:0">🔍 كشف الشذوذ <span class="badge-count">${list.length}</span></div>
+      <select id="mgDays">${[30, 60, 90].map(d => `<option value="${d}" ${days === d ? 'selected' : ''}>آخر ${d} يوم</option>`).join('')}</select>
+      <button class="btn btn-outline btn-sm" id="mgAnoExport">تصدير CSV</button></div>
+      <div class="mg-legend">${Object.entries(kinds).map(([k, n]) => `<span><b>${n}</b> ${esc(k)}</span>`).join('') || '<span>لا شيء</span>'}</div>
+      ${list.length ? list.slice(0, 150).map(a => `<div class="alert-item ${a.lv}"><span class="alert-icon">${a.lv === 'danger' ? '⛔' : '⚠️'}</span><div><div class="alert-title">${esc(a.kind)} — ${esc(a.v.name || vLabel(a.v))}</div><div class="alert-sub">${a.date} · ${esc(a.detail)}</div></div></div>`).join('') : '<div class="section-desc">مفيش أي شذوذ في الفترة دي 🎉</div>'}</div>`;
+}
+
+/* 5) الالتزام بتسجيل القراءات */
+function mgCompliance() {
+  const t = todayStr(), days = mgState.days, from = addDays(t, -(days - 1));
+  const rows = activeVehicles().map(v => {
+    const logs = vehicleLogsSorted(v.id), first = logs.length ? logs[0].date : null, start = first && first > from ? first : from; let exp = 0;
+    for (let d = start; d <= t; d = addDays(d, 1)) if (new Date(d + 'T00:00:00').getDay() !== 5) exp++;
+    const have = new Set(logs.filter(l => l.date >= start && l.date <= t).map(l => l.date)), got = [...have].filter(d => new Date(d + 'T00:00:00').getDay() !== 5).length;
+    const last = logs.length ? logs[logs.length - 1].date : null;
+    return { v, exp, got, pct: exp ? Math.min(100, got / exp * 100) : null, gap: last ? daysBetween(last, t) : null };
+  }).sort((a, b) => (a.pct === null ? 101 : a.pct) - (b.pct === null ? 101 : b.pct));
+  const tot = rows.reduce((s, r) => s + r.exp, 0), got = rows.reduce((s, r) => s + r.got, 0), all = tot ? got / tot * 100 : null;
+  const col = p => p === null ? 'var(--muted)' : (p >= 90 ? 'var(--primary)' : (p >= 70 ? 'var(--orange)' : 'var(--danger)'));
+  return `
+    <div class="panel"><div class="toolbar"><div class="panel-title" style="margin:0">✅ الالتزام بتسجيل القراءات</div>
+      <select id="mgDays">${[30, 60, 90].map(d => `<option value="${d}" ${days === d ? 'selected' : ''}>آخر ${d} يوم</option>`).join('')}</select></div>
+      <div class="cards-grid"><div class="stat-card"><div class="stat-label">التزام الأسطول</div><div class="stat-value" style="color:${col(all)}">${all === null ? '-' : all.toFixed(0) + '%'}</div><div class="stat-sub">${got} قراءة من ${tot} يوم مطلوب (من غير الجمعة)</div></div></div>
+      ${mgBars(rows.map(r => ({ label: vLabel(r.v), val: r.pct === null ? 0 : r.pct, color: col(r.pct), sub: r.gap === null ? 'مفيش قراءات' : (r.gap === 0 ? 'سُجّلت النهارده' : 'آخر قراءة من ' + r.gap + ' يوم') })), v => v.toFixed(0) + '%') || '<div class="section-desc">لا توجد سيارات</div>'}
+      <div class="file-note">الأيام المطلوبة بتبدأ من أول قراءة للسيارة، والجمعة غير محسوبة.</div></div>`;
+}
+
+function renderMgmt(main) {
+  const tabs = [['cost', '💲 تكلفة الكيلومتر'], ['total', '💰 التكلفة الإجمالية'], ['maint', '🛢️ الصيانة والرخص'], ['anom', '🔍 الشذوذ'], ['comp', '✅ الالتزام']];
+  const body = { cost: mgCost, total: mgTotal, maint: mgMaint, anom: mgAnomaliesHTML, comp: mgCompliance }[mgState.tab]();
+  main.innerHTML = `
+    <div class="topbar"><div class="welcome"><h1>📈 تقارير الإدارة</h1><p>تكلفة وصيانة وشذوذ والتزام الأسطول في مكان واحد</p></div></div>
+    <div class="mg-tabs">${tabs.map(([k, l]) => `<button class="mg-tab ${mgState.tab === k ? 'active' : ''}" data-mg="${k}">${l}</button>`).join('')}</div>${body}`;
+  main.querySelectorAll('[data-mg]').forEach(b => b.addEventListener('click', () => { mgState.tab = b.dataset.mg; renderMgmt(main); }));
+  const sp = document.getElementById('mgSpan'); if (sp) sp.addEventListener('change', () => { mgState.span = sp.value; renderMgmt(main); });
+  const dy = document.getElementById('mgDays'); if (dy) dy.addEventListener('change', () => { mgState.days = Number(dy.value); renderMgmt(main); });
+  const ex = document.getElementById('mgAnoExport'); if (ex) ex.addEventListener('click', () => { const l = mgAnomalies(mgState.days); if (!l.length) { toast('لا توجد بيانات'); return; } downloadFile('كشف_الشذوذ.csv', toCSV(l.map(a => ({ التاريخ: a.date, السيارة: a.v.name || vLabel(a.v), النوع: a.kind, التفاصيل: a.detail })))); });
 }
 
 /* ================= ALERTS ================= */

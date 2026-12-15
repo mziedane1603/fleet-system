@@ -110,6 +110,25 @@ td.mg-bad{background:#fdeceb}td.mg-good{background:#e4f5f1}
 .mg-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;margin:8px 0}.mg-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:5px}
 .mg-mini{height:5px;background:var(--primary-light);border-radius:4px;margin-top:4px;overflow:hidden}.mg-mini i{display:block;height:100%}
 @media (max-width:700px){.mg-lab{width:30%}}
+.db-hero{display:grid;grid-template-columns:240px 1fr;gap:14px;margin-bottom:6px}
+.db-health{background:linear-gradient(160deg,#0b6e5c,#0f8a72);color:#fff;border-radius:var(--radius);padding:16px;display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center}
+.db-ht{font-size:13px;font-weight:700;opacity:.9}.db-hs{font-size:14px;font-weight:800;margin-bottom:6px}
+.db-parts{width:100%;font-size:11.5px;margin-top:4px}.db-parts>div:not(.db-pb){display:flex;justify-content:space-between;margin-top:7px;opacity:.95}
+.db-pb{height:4px;background:rgba(255,255,255,.2);border-radius:3px;margin-top:3px}.db-pb i{display:block;height:100%;background:#fff;border-radius:3px}
+.db-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.db-k{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.db-k .stat-value small{font-size:11px;color:var(--muted);font-weight:700}
+.db-ks{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.db-spark{width:100%;height:34px;margin-top:2px}
+.db-chip{font-size:11px;font-weight:800;padding:2px 8px;border-radius:20px;white-space:nowrap}
+.db-up-bad{background:#fdeceb;color:var(--danger)}.db-up-good{background:#e4f5f1;color:var(--primary)}.db-flat{background:#eef2f1;color:var(--muted)}
+.db-sec{font-size:14px;font-weight:800;color:var(--primary-dark);margin:22px 0 10px;padding-inline-start:10px;border-inline-start:4px solid var(--primary)}
+.db-bars{display:flex;align-items:flex-end;gap:3px;height:120px}.db-bc{flex:1;height:100%;display:flex;align-items:flex-end}.db-bc i{display:block;width:100%;border-radius:3px 3px 0 0}
+.db-axis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-top:6px}
+.db-donut{display:flex;align-items:center;gap:18px;flex-wrap:wrap}.db-dl{flex:1;min-width:140px;font-size:12.5px}
+.db-dl>div{display:flex;align-items:center;gap:7px;margin:6px 0}.db-dl i{width:10px;height:10px;border-radius:3px;flex-shrink:0}.db-dl span{flex:1}
+@media (max-width:900px){.db-hero{grid-template-columns:1fr}.db-kpis{grid-template-columns:repeat(2,1fr)}}
+
 
 .bar-chart{display:flex;align-items:flex-end;gap:14px;height:190px;padding-top:10px;}
 .bar-col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:6px;}
@@ -248,7 +267,7 @@ async function installApp(){
   if(deferredInstall){ deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall=null; return; }
   showInstallHelp();
 }
-const APP_VERSION = 'v7.3';
+const APP_VERSION = 'v7.4';
 
 window.addEventListener('beforeinstallprompt', e=>{ e.preventDefault(); deferredInstall = e; if(currentUser) renderApp(); });
 let swWaiting = null;
@@ -696,102 +715,9 @@ function fileToThumb(file) {
   });
 }
 
-function renderDashboard(main){
-  const totalVehicles = activeVehicles().length;
-  const monthPrefix = todayStr().slice(0,7);
-  const monthLogs = MOV.dailyLogs.filter(l=>l.date.startsWith(monthPrefix));
-  const monthKm = monthLogs.reduce((s,l)=>s+(Number(l.distance)||0),0);
-  const monthExpenses = MOV.expenses.filter(e=>e.date.startsWith(monthPrefix));
-  const monthExpensesTotal = monthExpenses.reduce((s,e)=>s+(Number(e.amount)||0),0);
-  const todayLogs = MOV.dailyLogs.filter(l=>l.date===todayStr()).length;
-  const alerts = allAlerts();
-
-  const perVehicleKm = activeVehicles().map(v=>({
-    name: v.name || v.plateNumber || 'سيارة',
-    val: monthLogs.filter(l=>l.vehicleId===v.id).reduce((s,l)=>s+(Number(l.distance)||0),0)
-  })).sort((a,b)=>b.val-a.val).slice(0,6);
-  const maxKm = Math.max(1, ...perVehicleKm.map(x=>x.val));
-
-  main.innerHTML = `
-    ${dbError ? `
-    <div class="alert-item danger" style="margin-bottom:16px;align-items:flex-start;">
-      <span class="alert-icon">⛔</span>
-      <div>
-        <div class="alert-title">تعذر الاتصال بقاعدة البيانات (Firebase)</div>
-        <div class="alert-sub">أي إضافة أو تعديل الآن قد لا يُحفظ بشكل دائم. راجع صلاحيات Firestore Rules في Firebase Console.</div>
-      </div>
-    </div>` : ''}
-    <div class="topbar">
-      <div class="welcome">
-        <h1>👋 مرحباً بك في نظام متابعة السيارات</h1>
-        <p>نظرة عامة على أسطول التوزيع اليوم</p>
-      </div>
-      <div class="actions">
-        <button class="btn btn-primary" data-goto="daily-log">+ تسجيل قراءة جديدة</button>
-        <button class="btn btn-outline" data-goto="expenses">+ تسجيل مصروف</button>
-      </div>
-    </div>
-
-    <div class="cards-grid">
-      <div class="stat-card">
-        <div class="stat-top"><span class="stat-label">إجمالي السيارات</span><div class="stat-icon" style="background:#eaf6f0;color:var(--primary)">🚗</div></div>
-        <div class="stat-value">${fmtNum(totalVehicles)}</div>
-        <div class="stat-sub">مسجلة بالنظام</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-top"><span class="stat-label">قراءات اليوم</span><div class="stat-icon" style="background:#eaf1fb;color:var(--blue)">📅</div></div>
-        <div class="stat-value">${fmtNum(todayLogs)}</div>
-        <div class="stat-sub">${todayStr()}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-top"><span class="stat-label">كيلومترات الشهر</span><div class="stat-icon" style="background:#fdf3e0;color:var(--gold)">🛣️</div></div>
-        <div class="stat-value">${fmtNum(monthKm)}</div>
-        <div class="stat-sub">إجمالي المسافات المقطوعة</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-top"><span class="stat-label">مصروفات الشهر</span><div class="stat-icon" style="background:#fdece9;color:var(--orange)">💰</div></div>
-        <div class="stat-value">${fmtMoney(monthExpensesTotal)} ج.م</div>
-        <div class="stat-sub">${monthExpenses.length} حركة مصروف</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-top"><span class="stat-label">تنبيهات نشطة</span><div class="stat-icon" style="background:#fdeceb;color:var(--danger)">🔔</div></div>
-        <div class="stat-value">${fmtNum(alerts.length)}</div>
-        <div class="stat-sub">تحتاج مراجعة</div>
-      </div>
-    </div>
-
-    <div class="two-col">
-      <div class="panel">
-        <div class="panel-title">أعلى السيارات كيلومترات هذا الشهر</div>
-        ${perVehicleKm.length ? `
-        <div class="bar-chart">
-          ${perVehicleKm.map(x=>`
-            <div class="bar-col">
-              <div class="bar-val">${fmtNum(x.val)}</div>
-              <div class="bar" style="height:${Math.max(4,(x.val/maxKm)*140)}px"></div>
-              <div class="bar-label">${esc(x.name)}</div>
-            </div>
-          `).join('')}
-        </div>` : `<div class="section-desc">لا توجد قراءات مسجلة بعد هذا الشهر</div>`}
-      </div>
-      <div class="panel">
-        <div class="panel-title">أحدث التنبيهات <span class="badge-count">${alerts.length}</span></div>
-        ${alerts.length ? alerts.slice(0,5).map(a=>`
-          <div class="alert-item ${a.level}">
-            <span class="alert-icon">${a.level==='danger'?'⛔':'⚠️'}</span>
-            <div><div class="alert-title">${esc(a.title)}</div><div class="alert-sub">${esc(a.sub)}</div></div>
-          </div>
-        `).join('') : `<div class="section-desc">لا توجد تنبيهات حالياً 🎉</div>`}
-      </div>
-    </div>
-  `;
-  main.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>{currentView=b.dataset.goto; renderApp();}));
-}
-
-
 /* ================= NAV ================= */
 const NAV = [
-  { group: '', items: [{ id: 'dashboard', label: 'الرئيسية', icon: '🏠' }] },
+  { group: '', items: [{ id: 'dashboard', label: 'لوحة الأداء', icon: '📊' }] },
   { group: 'التعريفات', items: [
     { id: 'vehicles', label: 'السيارات', icon: '🚗' },
     { id: 'drivers-lines', label: 'السائقين وخطوط التوزيع', icon: '🧭' },
@@ -803,7 +729,6 @@ const NAV = [
   ] },
   { group: 'النظام', items: [
     { id: 'reports', label: 'التقارير', icon: '📊' },
-    { id: 'mgmt', label: 'تقارير الإدارة', icon: '📈' },
     { id: 'alerts', label: 'التنبيهات', icon: '🔔', badge: true },
     { id: 'import-export', label: 'استيراد وتصدير', icon: '📥' },
     { id: 'backup', label: 'النسخ الاحتياطي', icon: '💾', adminOnly: true },
@@ -891,7 +816,7 @@ function renderView() {
   const renderers = {
     'dashboard': renderDashboard, 'vehicles': renderVehicles, 'drivers-lines': renderDriversLines,
     'expense-types': renderExpenseTypes, 'daily-log': renderDailyLog, 'expenses': renderExpenses,
-    'reports': renderReports, 'mgmt': renderMgmt, 'alerts': renderAlerts, 'import-export': renderImportExport,
+    'reports': renderReports, 'alerts': renderAlerts, 'import-export': renderImportExport,
     'backup': renderBackup, 'users-manage': renderUsersManage, 'audit': renderAudit,
     'change-password': renderChangePassword,
   };
@@ -1819,16 +1744,157 @@ function mgCompliance() {
       <div class="file-note">الأيام المطلوبة بتبدأ من أول قراءة للسيارة، والجمعة غير محسوبة.</div></div>`;
 }
 
-function renderMgmt(main) {
+/* ================= EXECUTIVE DASHBOARD (الرئيسية + تقارير الإدارة) ================= */
+function mgCompData(days) {
+  const t = todayStr(), from = addDays(t, -(days - 1));
+  const rows = activeVehicles().map(v => {
+    const logs = vehicleLogsSorted(v.id), first = logs.length ? logs[0].date : null, start = first && first > from ? first : from; let exp = 0;
+    for (let d = start; d <= t; d = addDays(d, 1)) if (new Date(d + 'T00:00:00').getDay() !== 5) exp++;
+    const have = new Set(logs.filter(l => l.date >= start && l.date <= t).map(l => l.date)), got = [...have].filter(d => new Date(d + 'T00:00:00').getDay() !== 5).length;
+    const last = logs.length ? logs[logs.length - 1].date : null;
+    return { v, exp, got, pct: exp ? Math.min(100, got / exp * 100) : null, gap: last ? daysBetween(last, t) : null };
+  }).sort((a, b) => (a.pct === null ? 101 : a.pct) - (b.pct === null ? 101 : b.pct));
+  const tot = rows.reduce((s, r) => s + r.exp, 0), got = rows.reduce((s, r) => s + r.got, 0);
+  return { rows, tot, got, all: tot ? got / tot * 100 : null };
+}
+function mgOilData() {
+  const t = todayStr(), th = num(SETTINGS.oilChangeThreshold, 5000), from = addDays(t, -30);
+  return activeVehicles().map(v => {
+    const logs = vehicleLogsSorted(v.id); if (!logs.length) return { v, none: true };
+    const cum = cumulativeAt(v.id, logs[logs.length - 1].id), k30 = logs.filter(l => l.date > from).reduce((s, l) => s + num(l.distance), 0), avg = k30 / 30, rem = th - cum;
+    const days = rem <= 0 ? 0 : (avg > 0 ? Math.ceil(rem / avg) : null);
+    return { v, cum, avg, rem, days, th, date: days === null ? null : addDays(t, days) };
+  });
+}
+function dbData() {
+  const t = todayStr(), mo = t.slice(0, 7), pm = monthKeys(2)[0], dom = Number(t.slice(8, 10)), vs = activeVehicles(), dayOf = d => Number(d.slice(8, 10));
+  const sKm = f => MOV.dailyLogs.filter(f).reduce((s, l) => s + num(l.distance), 0), sEx = f => MOV.expenses.filter(f).reduce((s, x) => s + num(x.amount), 0);
+  const km = sKm(l => l.date.startsWith(mo)), kmP = sKm(l => l.date.startsWith(pm) && dayOf(l.date) <= dom);
+  const ex = sEx(x => x.date.startsWith(mo)), exP = sEx(x => x.date.startsWith(pm) && dayOf(x.date) <= dom);
+  const cpk = km > 0 ? ex / km : null, cpkP = kmP > 0 ? exP / kmP : null;
+  const days30 = Array.from({ length: 30 }, (_, i) => addDays(t, i - 29)), kmDay = {};
+  MOV.dailyLogs.forEach(l => { kmDay[l.date] = (kmDay[l.date] || 0) + num(l.distance); });
+  const kmSeries = days30.map(d => kmDay[d] || 0);
+  const ms12 = monthKeys(12), ex12 = ms12.map(m => sEx(x => x.date.startsWith(m)));
+  const ms6 = monthKeys(6), cpk6 = ms6.map(m => { const k = sKm(l => l.date.startsWith(m)), a = sEx(x => x.date.startsWith(m)); return k > 0 ? a / k : 0; });
+  const todayCnt = new Set(MOV.dailyLogs.filter(l => l.date === t).map(l => l.vehicleId)).size;
+  const comp = mgCompData(30), oil = mgOilData(), anos = mgAnomalies(30), alerts = allAlerts();
+  const lic = vs.filter(v => v.licenseDate), licOk = lic.filter(v => daysBetween(t, v.licenseDate) >= 0).length;
+  const oilKnown = oil.filter(o => !o.none), oilOk = oilKnown.filter(o => o.rem > 0).length;
+  const bad = new Set(anos.map(a => a.v.name || vLabel(a.v)));
+  const parts = [
+    { k: 'الالتزام بتسجيل القراءات', p: comp.all },
+    { k: 'تراخيص سارية', p: lic.length ? licOk / lic.length * 100 : null },
+    { k: 'الزيت في ميعاده', p: oilKnown.length ? oilOk / oilKnown.length * 100 : null },
+    { k: 'سيارات بدون شذوذ', p: vs.length ? Math.max(0, 100 - bad.size / vs.length * 100) : null },
+  ];
+  const av = parts.filter(x => x.p !== null), score = av.length ? av.reduce((s, x) => s + x.p, 0) / av.length : null;
+  return { t, mo, vs, km, kmP, ex, exP, cpk, cpkP, kmSeries, ex12, ms12, cpk6, ms6, todayCnt, comp, oil, anos, alerts, parts, score };
+}
+const dbChip = (cur, prev, upBad) => {
+  if (!prev || cur === null || cur === undefined) return '<span class="db-chip db-flat">—</span>';
+  const p = (cur / prev - 1) * 100; if (Math.abs(p) < 0.5) return '<span class="db-chip db-flat">■ ثابت</span>';
+  const bad = upBad ? p > 0 : p < 0;
+  return `<span class="db-chip ${bad ? 'db-up-bad' : 'db-up-good'}">${p > 0 ? '▲' : '▼'} ${Math.abs(p).toFixed(0)}%</span>`;
+};
+function dbSpark(vals, color) {
+  const W = 120, H = 34, mx = Math.max(1, ...vals), st = W / Math.max(1, vals.length - 1);
+  const pts = vals.map((v, i) => [i * st, H - 3 - (v / mx) * (H - 8)]), line = pts.map(q => q[0].toFixed(1) + ',' + q[1].toFixed(1)).join(' ');
+  return `<svg class="db-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polygon points="0,${H} ${line} ${W},${H}" fill="${color}" opacity=".13"/><polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${line}"/></svg>`;
+}
+function dbRing(p, col) {
+  const r = 52, c = 2 * Math.PI * r, v = p === null ? 0 : Math.max(0, Math.min(100, p));
+  return `<svg viewBox="0 0 130 130" width="124" height="124"><circle cx="65" cy="65" r="${r}" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="11"/><circle cx="65" cy="65" r="${r}" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${(v / 100 * c).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 65 65)"/><text x="65" y="63" text-anchor="middle" font-size="30" font-weight="800" fill="#fff">${p === null ? '-' : Math.round(p)}</text><text x="65" y="82" text-anchor="middle" font-size="11" fill="rgba(255,255,255,.8)">من 100</text></svg>`;
+}
+function dbDonut(items) {
+  const tot = items.reduce((s, x) => s + x.v, 0); if (!tot) return '';
+  const r = 38, c = 2 * Math.PI * r; let off = 0;
+  return `<svg viewBox="0 0 100 100" width="132" height="132">${items.map(x => { const len = x.v / tot * c, s = `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${x.color}" stroke-width="16" stroke-dasharray="${len.toFixed(2)} ${(c - len).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 50 50)"><title>${esc(x.k)}: ${fmtMoney(x.v)}</title></circle>`; off += len; return s; }).join('')}<text x="50" y="48" text-anchor="middle" font-size="7" fill="var(--muted)">الإجمالي</text><text x="50" y="58" text-anchor="middle" font-size="8.5" font-weight="800" fill="var(--text)">${fmtNum(Math.round(tot))}</text></svg>`;
+}
+function dbKmBars(vals, t) {
+  const mx = Math.max(1, ...vals);
+  return `<div class="db-bars">${vals.map((v, i) => { const d = addDays(t, i - 29), fri = new Date(d + 'T00:00:00').getDay() === 5; return `<div class="db-bc" title="${d}: ${fmtNum(v)} كم"><i style="height:${v ? Math.max(3, v / mx * 100) : 2}%;background:${fri ? 'var(--gold)' : 'var(--primary)'};opacity:${v ? 1 : .25}"></i></div>`; }).join('')}</div><div class="db-axis"><span>${addDays(t, -29).slice(5)}</span><span>أقصى يوم ${fmtNum(mx)} كم</span><span>${t.slice(5)}</span></div>`;
+}
+function dbFleetTable(D) {
+  const mo = D.mo, th = num(SETTINGS.oilChangeThreshold, 5000), t = D.t;
+  const rows = D.vs.map(v => {
+    const km = MOV.dailyLogs.filter(l => l.vehicleId === v.id && l.date.startsWith(mo)).reduce((s, l) => s + num(l.distance), 0);
+    const ex = MOV.expenses.filter(x => x.vehicleId === v.id && x.date.startsWith(mo)).reduce((s, x) => s + num(x.amount), 0);
+    const c = D.comp.rows.find(r => r.v.id === v.id), o = D.oil.find(r => r.v.id === v.id), ld = v.licenseDate ? daysBetween(t, v.licenseDate) : null;
+    return { v, km, ex, cpk: km > 0 ? ex / km : null, pct: c ? c.pct : null, o, ld };
+  }).sort((a, b) => b.ex - a.ex);
+  const fc = D.cpk, pc = p => p === null ? 'var(--muted)' : (p >= 90 ? 'var(--primary)' : (p >= 70 ? 'var(--orange)' : 'var(--danger)'));
+  return `<div class="table-wrap"><table><thead><tr><th>السيارة</th><th>كم الشهر</th><th>المصروفات</th><th>تكلفة/كم</th><th>الالتزام</th><th>الزيت</th><th>الترخيص</th></tr></thead><tbody>${rows.map(r => {
+    const cc = r.cpk === null || !fc ? '' : (r.cpk > fc * 1.25 ? 'mg-bad' : (r.cpk < fc * .75 ? 'mg-good' : ''));
+    const oilCell = !r.o || r.o.none ? '<span class="mg-muted">-</span>' : `${r.o.rem <= 0 ? '<b class="mg-bad">متأخر</b>' : fmtNum(r.o.rem) + ' كم'}<div class="mg-mini"><i style="width:${Math.min(100, r.o.cum / th * 100)}%;background:${r.o.cum >= th ? 'var(--danger)' : (r.o.cum >= th * .8 ? 'var(--orange)' : 'var(--primary)')}"></i></div>`;
+    const licCell = r.ld === null ? '<span class="mg-muted">-</span>' : (r.ld < 0 ? `<b class="mg-bad">منتهي</b>` : (r.ld <= 30 ? `<b style="color:var(--orange)">${r.ld} يوم</b>` : `<span class="mg-muted">${r.ld} يوم</span>`));
+    return `<tr><td><b>${esc(vLabel(r.v))}</b></td><td>${fmtNum(r.km)}</td><td>${fmtMoney(r.ex)}</td><td class="${cc}">${r.cpk === null ? '-' : fmtMoney(r.cpk)}</td><td style="color:${pc(r.pct)};font-weight:800">${r.pct === null ? '-' : r.pct.toFixed(0) + '%'}</td><td>${oilCell}</td><td>${licCell}</td></tr>`;
+  }).join('') || '<tr class="empty-row"><td colspan="7">لا توجد سيارات</td></tr>'}</tbody></table></div>`;
+}
+function mgDetailHTML() {
   const tabs = [['cost', '💲 تكلفة الكيلومتر'], ['total', '💰 التكلفة الإجمالية'], ['maint', '🛢️ الصيانة والرخص'], ['anom', '🔍 الشذوذ'], ['comp', '✅ الالتزام']];
   const body = { cost: mgCost, total: mgTotal, maint: mgMaint, anom: mgAnomaliesHTML, comp: mgCompliance }[mgState.tab]();
-  main.innerHTML = `
-    <div class="topbar"><div class="welcome"><h1>📈 تقارير الإدارة</h1><p>تكلفة وصيانة وشذوذ والتزام الأسطول في مكان واحد</p></div></div>
-    <div class="mg-tabs">${tabs.map(([k, l]) => `<button class="mg-tab ${mgState.tab === k ? 'active' : ''}" data-mg="${k}">${l}</button>`).join('')}</div>${body}`;
-  main.querySelectorAll('[data-mg]').forEach(b => b.addEventListener('click', () => { mgState.tab = b.dataset.mg; renderMgmt(main); }));
-  const sp = document.getElementById('mgSpan'); if (sp) sp.addEventListener('change', () => { mgState.span = sp.value; renderMgmt(main); });
-  const dy = document.getElementById('mgDays'); if (dy) dy.addEventListener('change', () => { mgState.days = Number(dy.value); renderMgmt(main); });
+  return `<div class="mg-tabs">${tabs.map(([k, l]) => `<button class="mg-tab ${mgState.tab === k ? 'active' : ''}" data-mg="${k}">${l}</button>`).join('')}</div>${body}`;
+}
+function bindMgDetail() {
+  const box = document.getElementById('mgDetail'); if (!box) return;
+  const redo = () => { box.innerHTML = mgDetailHTML(); bindMgDetail(); };
+  box.querySelectorAll('[data-mg]').forEach(b => b.addEventListener('click', () => { mgState.tab = b.dataset.mg; redo(); }));
+  const sp = document.getElementById('mgSpan'); if (sp) sp.addEventListener('change', () => { mgState.span = sp.value; redo(); });
+  const dy = document.getElementById('mgDays'); if (dy) dy.addEventListener('change', () => { mgState.days = Number(dy.value); redo(); });
   const ex = document.getElementById('mgAnoExport'); if (ex) ex.addEventListener('click', () => { const l = mgAnomalies(mgState.days); if (!l.length) { toast('لا توجد بيانات'); return; } downloadFile('كشف_الشذوذ.csv', toCSV(l.map(a => ({ التاريخ: a.date, السيارة: a.v.name || vLabel(a.v), النوع: a.kind, التفاصيل: a.detail })))); });
+}
+function renderDashboard(main) {
+  const D = dbData(), n = D.vs.length;
+  const sc = D.score, scCol = sc === null ? '#fff' : (sc >= 85 ? '#7ff0c8' : (sc >= 70 ? '#ffe08a' : (sc >= 50 ? '#ffb27a' : '#ff9b98'))), scTxt = sc === null ? 'لا بيانات كافية' : (sc >= 85 ? 'أداء ممتاز' : (sc >= 70 ? 'أداء جيد' : (sc >= 50 ? 'يحتاج متابعة' : 'حرج — تدخّل')));
+  const tList = {}; MOV.expenses.filter(x => x.date.startsWith(D.mo)).forEach(x => { const k = tName(x); tList[k] = (tList[k] || 0) + num(x.amount); });
+  const types = Object.entries(tList).sort((a, b) => b[1] - a[1]), colOf = {}; types.forEach(([k], i) => colOf[k] = MG_COL[i % MG_COL.length]);
+  const tTot = types.reduce((s, x) => s + x[1], 0);
+  const attention = [...D.alerts.map(a => ({ lv: a.level, t: a.title, s: a.sub })), ...D.anos.slice(0, 5).map(a => ({ lv: a.lv, t: a.kind + ' — ' + (a.v.name || vLabel(a.v)), s: a.date + ' · ' + a.detail }))];
+  const cpkRows = D.vs.map(v => { const k = MOV.dailyLogs.filter(l => l.vehicleId === v.id && l.date.startsWith(D.mo)).reduce((s, l) => s + num(l.distance), 0), a = MOV.expenses.filter(x => x.vehicleId === v.id && x.date.startsWith(D.mo)).reduce((s, x) => s + num(x.amount), 0); return { v, k, p: k > 0 ? a / k : null }; }).filter(x => x.p !== null).sort((a, b) => b.p - a.p);
+  const kpi = (ico, bg, lab, val, sub, chip, spark) => `<div class="db-k"><div class="stat-top"><span class="stat-label">${lab}</span><div class="stat-icon" style="background:${bg}">${ico}</div></div><div class="stat-value">${val}</div><div class="db-ks"><span class="stat-sub">${sub}</span>${chip || ''}</div>${spark || ''}</div>`;
+  main.innerHTML = `
+    ${dbError ? `<div class="alert-item danger" style="margin-bottom:16px;align-items:flex-start;"><span class="alert-icon">⛔</span><div><div class="alert-title">تعذر الاتصال بقاعدة البيانات (Firebase)</div><div class="alert-sub">أي إضافة أو تعديل الآن قد لا يُحفظ بشكل دائم. راجع صلاحيات Firestore Rules في Firebase Console.</div></div></div>` : ''}
+    <div class="topbar">
+      <div class="welcome"><h1>📊 لوحة أداء الأسطول</h1><p>${fmtNum(n)} سيارة · ${D.t} · مقارنة الشهر الحالي بنفس الفترة من الشهر الماضي</p></div>
+      <div class="actions"><button class="btn btn-primary" data-goto="daily-log">+ تسجيل قراءة</button><button class="btn btn-outline" data-goto="expenses">+ تسجيل مصروف</button></div>
+    </div>
+    <div class="db-hero">
+      <div class="db-health"><div class="db-ht">مؤشر صحة الأسطول</div>${dbRing(sc, scCol)}<div class="db-hs" style="color:${scCol}">${scTxt}</div>
+        <div class="db-parts">${D.parts.map(x => `<div><span>${x.k}</span><b>${x.p === null ? '-' : x.p.toFixed(0) + '%'}</b></div><div class="db-pb"><i style="width:${x.p === null ? 0 : x.p}%"></i></div>`).join('')}</div></div>
+      <div class="db-kpis">
+        ${kpi('🛣️', '#fdf3e0', 'كيلومترات الشهر', fmtNum(D.km), 'الشهر الماضي لنفس الفترة ' + fmtNum(D.kmP), dbChip(D.km, D.kmP, false), dbSpark(D.kmSeries, 'var(--gold)'))}
+        ${kpi('💰', '#fdece9', 'مصروفات الشهر', fmtMoney(D.ex) + ' <small>ج.م</small>', 'نفس الفترة السابقة ' + fmtMoney(D.exP), dbChip(D.ex, D.exP, true), dbSpark(D.ex12, 'var(--orange)'))}
+        ${kpi('⛽', '#eaf6f0', 'تكلفة الكيلومتر', D.cpk === null ? '-' : fmtMoney(D.cpk) + ' <small>ج.م</small>', D.cpkP === null ? 'لا مقارنة' : 'السابق ' + fmtMoney(D.cpkP), dbChip(D.cpk, D.cpkP, true), dbSpark(D.cpk6, 'var(--primary)'))}
+        ${kpi('📅', '#eaf1fb', 'قراءات اليوم', D.todayCnt + ' / ' + n, n ? (D.todayCnt / n * 100).toFixed(0) + '% من الأسطول سجّل' : '', '', '')}
+        ${kpi('✅', '#e4f5f1', 'الالتزام (30 يوم)', D.comp.all === null ? '-' : D.comp.all.toFixed(0) + '%', D.comp.got + ' من ' + D.comp.tot + ' يوم مطلوب', '', '')}
+        ${kpi('🔔', '#fdeceb', 'يحتاج تدخّل', fmtNum(D.alerts.length + D.anos.length), D.alerts.length + ' تنبيه · ' + D.anos.length + ' شذوذ', '', '')}
+      </div>
+    </div>
+
+    <div class="db-sec">📈 الاتجاهات</div>
+    <div class="two-col">
+      <div class="panel"><div class="panel-title">💲 تكلفة الكيلومتر — آخر 6 شهور</div>${mgTrend(D.cpk6, D.ms6.map(m => m.slice(2)))}</div>
+      <div class="panel"><div class="panel-title">💰 إجمالي المصروفات — آخر 12 شهر</div>${mgTrend(D.ex12, D.ms12.map(m => m.slice(2)))}</div>
+    </div>
+    <div class="panel"><div class="panel-title">🛣️ الكيلومترات اليومية — آخر 30 يوم <span class="file-note" style="margin:0">(الأصفر = الجمعة)</span></div>${dbKmBars(D.kmSeries, D.t)}</div>
+
+    <div class="db-sec">🚗 لوحة السيارات</div>
+    <div class="panel"><div class="panel-title">تقييم شامل لكل سيارة <span class="file-note" style="margin:0">(أحمر: تكلفة/كم أعلى من المتوسط بـ25%+ · أخضر: أقل بـ25%+)</span></div>${dbFleetTable(D)}</div>
+    <div class="two-col">
+      <div class="panel"><div class="panel-title">⛽ ترتيب السيارات بتكلفة الكيلومتر</div>${cpkRows.length ? mgBars(cpkRows.map(x => ({ label: vLabel(x.v), val: x.p, color: D.cpk && x.p > D.cpk * 1.25 ? 'var(--danger)' : (D.cpk && x.p < D.cpk * .75 ? 'var(--primary)' : 'var(--blue)'), sub: fmtNum(x.k) + ' كم' })), v => fmtMoney(v)) : '<div class="section-desc">مفيش كيلومترات متسجلة الشهر ده</div>'}</div>
+      <div class="panel"><div class="panel-title">🧾 المصروفات حسب النوع (الشهر ده)</div>${types.length ? `<div class="db-donut">${dbDonut(types.map(([k, v]) => ({ k, v, color: colOf[k] })))}<div class="db-dl">${types.slice(0, 7).map(([k, v]) => `<div><i style="background:${colOf[k]}"></i><span>${esc(k)}</span><b>${(v / tTot * 100).toFixed(0)}%</b></div>`).join('')}</div></div>` : '<div class="section-desc">مفيش مصروفات الشهر ده</div>'}</div>
+    </div>
+
+    <div class="db-sec">🚨 الأولويات</div>
+    <div class="panel"><div class="panel-title">يحتاج تدخّل <span class="badge-count">${attention.length}</span></div>
+      ${attention.length ? attention.slice(0, 10).map(a => `<div class="alert-item ${a.lv}"><span class="alert-icon">${a.lv === 'danger' ? '⛔' : '⚠️'}</span><div><div class="alert-title">${esc(a.t)}</div><div class="alert-sub">${esc(a.s)}</div></div></div>`).join('') : '<div class="section-desc">كل حاجة تمام 🎉</div>'}
+      ${attention.length > 10 ? '<div class="file-note">باقي التفاصيل في تبويب الشذوذ أسفل أو صفحة التنبيهات.</div>' : ''}</div>
+
+    <div class="db-sec">📂 تقارير تفصيلية</div>
+    <div id="mgDetail">${mgDetailHTML()}</div>`;
+  main.querySelectorAll('[data-goto]').forEach(b => b.addEventListener('click', () => { currentView = b.dataset.goto; renderApp(); }));
+  bindMgDetail();
 }
 
 /* ================= ALERTS ================= */
